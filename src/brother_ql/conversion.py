@@ -307,6 +307,14 @@ def _bound_and_prepare(
     turned = options["rotate"] in (90, 270)
     across, along = (height, width) if turned else (width, height)
 
+    # A band is at least one row of the image: a row wider than a band's budget could
+    # not be prepared within it. No label is drawn from an image that wide.
+    if width > BAND_PIXELS:
+        raise ValueError(
+            f"Image is {width} pixels wide; an endless label is drawn from at most "
+            f"{BAND_PIXELS}"
+        )
+
     target = label_spec.printable_width * scale
     # The rows it prints: its length scaled as its width is to the label's (to twice
     # the label's width at 600 DPI, so the rows are twice as dense along the tape).
@@ -325,8 +333,9 @@ def _bound_and_prepare(
     return _prepare_in_bands(held, size, options["red"])
 
 
-# Rows prepared and resampled at a time: a band's copies are all that is copied at once.
-_BAND = 512
+#: Pixels prepared and resampled at a time: a band's copies are all that is copied at
+#: once, whatever the image's shape.
+BAND_PIXELS = 1 << 20
 
 
 def _prepare_in_bands(
@@ -338,7 +347,9 @@ def _prepare_in_bands(
     colour keys resolved, 16-bit scaled), so every mode is averaged as the brightness
     it prints as, and thin lines are kept. The width is resampled band by band (a
     width-only resample mixes pixels within a row only, so it is exact per band), then
-    the height in one pass over the label-wide result. The image is taken out of `held`
+    the height in one pass over the label-wide result. A shrink by a large factor first
+    averages whole blocks of pixels, as Pillow's reducing_gap does, so the resample's
+    filter spans a bounded number of source pixels. The image is taken out of `held`
     and released after the first pass: the caller passes the only reference, so the
     source and the second pass's copies are never in memory together.
     """
@@ -353,18 +364,31 @@ def _prepare_in_bands(
     mode = prepare_image_mode(im.crop((0, 0, im.width, 1)), red, scale).mode
     mode = "L" if mode == "1" else mode
 
-    narrow = Image.new(mode, (width, im.height))
-    for top in range(0, im.height, _BAND):
-        band = im.crop((0, top, im.width, min(top + _BAND, im.height)))
+    # A large shrink in height averages whole blocks of rows inside each band first:
+    # a band holds a whole number of blocks, so the blocks are the same as the whole
+    # image's. The label-wide image then holds one row per block, not per source row.
+    rows_per_band = max(1, BAND_PIXELS // im.width)
+    block = max(1, min(int(im.height / height / _GAP), rows_per_band))
+    rows_per_band -= rows_per_band % block
+    narrow = Image.new(mode, (width, -(-im.height // block)))
+    for top in range(0, im.height, rows_per_band):
+        band = im.crop((0, top, im.width, min(top + rows_per_band, im.height)))
         band = prepare_image_mode(band, red, scale).convert(mode)
+        if block > 1:
+            band = band.reduce((1, block))
         if band.width != width:
-            band = band.resize((width, band.height), lanczos)
-        narrow.paste(band, (0, top))
+            band = band.resize((width, band.height), lanczos, reducing_gap=_GAP)
+        narrow.paste(band, (0, top // block))
     del im, band
 
     if narrow.height == height:
         return narrow
-    return narrow.resize((width, height), lanczos)
+    return narrow.resize((width, height), lanczos, reducing_gap=_GAP)
+
+
+# A shrink beyond this factor averages blocks first; the LANCZOS filter then shrinks
+# by at most this much, so its coefficients stay a small multiple of the output.
+_GAP = 2.0
 
 
 def _initialize_printer(qlr: BrotherQLRaster) -> None:

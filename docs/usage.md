@@ -6,7 +6,7 @@ The library turns PIL images into Brother QL raster instructions. It never talks
 
 ## Creating images
 
-The library accepts PIL/Pillow images, or a file path. A path is opened only as PNG, JPEG (MPO included: a JPEG holding more pictures, as phones write), GIF, BMP, TIFF, WebP or PPM (`brother_ql.image_processing.IMAGE_FORMATS`). Pillow identifies a file by its content, not its name, so an upload holding PostScript is refused rather than rendered through Ghostscript. An image you opened yourself and have not loaded yet is held to the same list, and is decoded before conversion starts, so a truncated or corrupt upload raises `ValueError` either way. Create images any way you like:
+The library accepts PIL/Pillow images, or a file path. A path is opened only as PNG, JPEG (MPO included: a JPEG holding more pictures, as phones write), GIF, BMP, TIFF, WebP or PPM (`brother_ql.image_processing.IMAGE_FORMATS`). Pillow identifies a file by its content, not its name, so an upload holding PostScript is refused rather than rendered through Ghostscript. An image you opened yourself and have not loaded yet is held to the same list, and is decoded before conversion starts, so a truncated or corrupt upload raises `ValueError` either way. An endless label is drawn from an image at most 1,048,576 pixels wide (`brother_ql.conversion.BAND_PIXELS`); a wider one raises `ValueError`. Create images any way you like:
 
 ```python
 from PIL import Image, ImageDraw

@@ -219,15 +219,52 @@ def value_scale(im: Image.Image) -> float:
     if im.mode in _WIDE_INT_MODES or (im.mode == "I" and _band_max(im) > 255):
         return 1 / 257
     if im.mode == "F":
-        low, high = im.getextrema()
-        if (
-            isinstance(low, float | int)
-            and isinstance(high, float | int)
-            and low >= 0
-            and high <= 1
-        ):
+        finite = _finite_range(im)
+        if finite is not None and finite[0] >= 0 and finite[1] <= 1:
             return 255
     return 1
+
+
+# Above any finite 32-bit float: a pixel beyond it is infinite.
+_FLOAT_MAX = 3.0e38
+
+# Pixels read at a time by _finite_range, so its copies stay small.
+_RANGE_BAND_PIXELS = 1 << 20
+
+
+def _finite_range(im: Image.Image) -> tuple[float, float] | None:
+    """The lowest and highest finite values of a mode "F" image, or None if it has none.
+
+    getextrema() starts from the first pixel and compares with < and >, so one NaN
+    there makes both ends NaN, and an infinity is an end. NaN and infinite pixels
+    (a float TIFF's no-data) are set past the other end before each band is read.
+    """
+    low = high = None
+    rows = max(1, _RANGE_BAND_PIXELS // im.width)
+    for top in range(0, im.height, rows):
+        band = im.crop((0, top, im.width, min(top + rows, im.height)))
+        odd = ImageMath.lambda_eval(
+            lambda a: ((a["x"] != a["x"]) + (abs(a["x"]) > _FLOAT_MAX)) * 255, x=band
+        ).convert("L")
+        for_low, for_high = band.copy(), band
+        for_low.paste(_FLOAT_MAX, mask=odd)
+        for_high.paste(-_FLOAT_MAX, mask=odd)
+        band_low = _extreme(for_low, 0)
+        band_high = _extreme(for_high, 1)
+        if band_low <= band_high:
+            low = band_low if low is None else min(low, band_low)
+            high = band_high if high is None else max(high, band_high)
+    if low is None or high is None:
+        return None
+    return (low, high)
+
+
+def _extreme(im: Image.Image, end: int) -> float:
+    """getextrema()'s low (end 0) or high (end 1) of a single-band image."""
+    value = im.getextrema()[end]
+    if isinstance(value, tuple):
+        raise ValueError(f"Expected a single-band image, got mode {im.mode}")
+    return float(value)
 
 
 def _band_max(im: Image.Image) -> float:
