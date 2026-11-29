@@ -156,8 +156,13 @@ class BrotherQLRaster:
         self._pquality = bool(value)
 
     def add_initialize(self) -> None:
-        """Initialize the printer (ESC @)."""
+        """Initialize the printer (ESC @).
+
+        ESC @ returns the printer to its defaults, compression off among them, so the
+        raster rows that follow are uncompressed until add_compression sends M again.
+        """
         self.page_number = 0
+        self._compression = False
         self.data += b"\x1b\x40"  # ESC @
 
     def add_status_information(self) -> None:

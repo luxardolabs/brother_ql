@@ -8,12 +8,15 @@ Licensed under GPL-3.0-or-later
 """
 
 import logging
+import warnings
 from collections.abc import Callable
 from pathlib import Path
 
 from PIL import Image, ImageChops, ImageOps
 
 logger = logging.getLogger(__name__)
+
+_EXIF_ORIENTATION = 0x0112
 
 
 def filtered_hsv(
@@ -62,13 +65,25 @@ def load_image(image: Image.Image | str | Path) -> Image.Image:
         ValueError: If image cannot be loaded
     """
     if isinstance(image, Image.Image):
+        # The EXIF orientation says how the image is meant to be seen; a phone photo
+        # stored sideways or upside down prints as displayed, not as stored. Without
+        # one the caller's own image is passed through untouched.
+        if image.getexif().get(_EXIF_ORIENTATION, 1) != 1:
+            return ImageOps.exif_transpose(image)
         return image
 
     try:
-        # Image.open() is lazy and holds the file open until someone closes the image,
-        # which convert() never does. copy() decodes the pixels, so the file closes here.
-        with Image.open(image) as opened:
-            return opened.copy()
+        # Pillow only WARNS between MAX_IMAGE_PIXELS and twice that, then decodes; an
+        # image that large is never a label, so the warning is refused like the error.
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            # Image.open() is lazy and holds the file open until someone closes the
+            # image, which convert() never does. exif_transpose() decodes the pixels
+            # into a new image, so the file closes here.
+            with Image.open(image) as opened:
+                return ImageOps.exif_transpose(opened)
+    except (Image.DecompressionBombError, Image.DecompressionBombWarning) as e:
+        raise ValueError(f"Image too large to be a label: {e}") from e
     except Exception as e:
         raise ValueError(
             f"Cannot load image. Expected PIL Image, filename, or Path object. Got: {type(image)}"
@@ -84,22 +99,42 @@ def prepare_image_mode(im: Image.Image, red: bool = False) -> Image.Image:
         red: Whether red/black printing is enabled
 
     Returns:
-        Image with appropriate mode
+        Image in mode "1", "L" or "RGB", so the rest of the pipeline (white canvas
+        fills, thresholds) reads its values as 8-bit brightness
     """
+    # 16- and 32-bit integer grayscale (a scanner's 16-bit PNG) runs 0-65535; a plain
+    # convert("L") clips it at 255, so all but the darkest ink turns white.
+    if im.mode in _WIDE_INT_MODES:
+        im = im.convert("I").point(lambda v: v * (1 / 257)).convert("L")
+    elif im.mode == "F":
+        im = im.convert("L")
+
+    # A transparent palette index or colour key (GIF, PNG tRNS) is background, not ink.
+    if "transparency" in im.info and im.mode in ("P", "L", "RGB"):
+        im = im.convert("RGBA")
+
     # Handle transparency
-    if im.mode.endswith("A"):
+    if im.mode in ("LA", "La", "PA", "RGBA", "RGBa"):
         # Place on white background
+        im = im.convert("RGBA")
         bg = Image.new("RGB", im.size, (255, 255, 255))
         bg.paste(im, mask=im.split()[-1])
         im = bg
     # Handle palette images (GIF)
     elif im.mode == "P":
         im = im.convert("RGB" if red else "L")
+    # CMYK, YCbCr, LAB, HSV: their "white" is not (255, 255, 255)
+    elif im.mode not in ("1", "L", "RGB"):
+        im = im.convert("RGB")
+
     # Handle grayscale when printing red
-    elif im.mode == "L" and red:
+    if im.mode in ("1", "L") and red:
         im = im.convert("RGB")
 
     return im
+
+
+_WIDE_INT_MODES = ("I", "I;16", "I;16L", "I;16B", "I;16N")
 
 
 def rotate_image(

@@ -99,8 +99,13 @@ def _spec_from_json(
     keeps the bundled model's dimensions and capabilities.
     """
     fields: dict[str, Any] = {}
+    # get_model looks a model up by its canonical name (upper case, `-`), so the entry
+    # is stored under that name; a `name` naming another model is refused, since the
+    # entry could then never be found by either.
     if "name" in raw:
-        fields["name"] = str(raw["name"])
+        if canonical_model_name(str(raw["name"])) != model_id:
+            raise ValueError(f"name {raw['name']!r} does not match its key")
+    fields["name"] = model_id
     if "min_max_length_dots" in raw:
         low, high = raw["min_max_length_dots"]
         fields["min_max_length_dots"] = (int(low), int(high))
@@ -112,7 +117,7 @@ def _spec_from_json(
         if flag in raw:
             fields[flag] = bool(raw[flag])
     if "positioning" in raw:
-        fields["positioning"] = raw["positioning"]
+        fields["positioning"] = _positioning_from_json(raw["positioning"])
 
     if base is not None:
         return replace(base, **fields)
@@ -132,6 +137,32 @@ def _spec_from_json(
     )
 
 
+def canonical_model_name(name: str) -> str:
+    """The name a model is stored and looked up under: upper case, `-` for `_`."""
+    return name.upper().replace("_", "-")
+
+
+def _positioning_from_json(raw: object) -> dict[str, dict[str, int]]:
+    """Positioning overrides as {label id: {setting: dots}}, refused when malformed.
+
+    Read as-is, a string ("450") loads fine and fails later inside convert() with a
+    TypeError that reaches the CLI user as a traceback.
+    """
+    if not isinstance(raw, dict):
+        raise ValueError("positioning must map label ids to settings")
+    result: dict[str, dict[str, int]] = {}
+    for label_id, settings in raw.items():
+        if not isinstance(settings, dict):
+            raise ValueError(f"positioning for {label_id!r} must be an object")
+        for key, value in settings.items():
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ValueError(
+                    f"positioning {label_id!r} {key!r} must be a whole number of dots"
+                )
+        result[str(label_id)] = dict(settings)
+    return result
+
+
 def _merge_file(path: Path, into: dict[str, PrinterModel]) -> None:
     """Merge one JSON file of model definitions into `into`, keyed by identifier."""
     try:
@@ -140,7 +171,8 @@ def _merge_file(path: Path, into: dict[str, PrinterModel]) -> None:
     except json.JSONDecodeError as exc:
         raise ValueError(f"{path} is not valid JSON") from exc
 
-    for model_id, raw in data.items():
+    for key, raw in data.items():
+        model_id = canonical_model_name(key)
         try:
             into[model_id] = _spec_from_json(model_id, raw, into.get(model_id))
         except (AttributeError, KeyError, TypeError, ValueError) as exc:
@@ -179,7 +211,16 @@ def load_models_from(path: str | Path) -> None:
 
 
 def register_model(spec: PrinterModel) -> None:
-    """Add or replace a single model definition programmatically."""
+    """Add or replace a single model definition programmatically.
+
+    Raises:
+        ValueError: If the name is not canonical (upper case, `-`), so get_model
+            could never find it
+    """
+    if spec.name != canonical_model_name(spec.name):
+        raise ValueError(
+            f"Model name {spec.name!r} must be {canonical_model_name(spec.name)!r}"
+        )
     _registry()[spec.name] = spec
 
 
@@ -196,8 +237,7 @@ def all_models() -> dict[str, PrinterModel]:
 
 def get_model(identifier: str) -> PrinterModel | None:
     """Get a printer model by string identifier."""
-    identifier = identifier.upper().replace("_", "-")
-    return _registry().get(identifier)
+    return _registry().get(canonical_model_name(identifier))
 
 
 def get_two_color_models() -> list[PrinterModel]:

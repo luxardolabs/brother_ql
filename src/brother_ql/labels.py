@@ -106,7 +106,13 @@ def _spec_from_json(
     if "height_mm" in raw:
         fields["height_mm"] = float(raw["height_mm"]) if raw["height_mm"] else None
     if "kind" in raw:
-        fields["kind"] = _KIND_BY_NAME.get(raw["kind"], LabelKind.DIE_CUT)
+        # An unknown kind ("Endless") is refused: read as die-cut, it fails much later
+        # with a TypeError on the missing printable height.
+        if raw["kind"] not in _KIND_BY_NAME:
+            raise ValueError(
+                f"unknown kind {raw['kind']!r}; use one of {sorted(_KIND_BY_NAME)}"
+            )
+        fields["kind"] = _KIND_BY_NAME[raw["kind"]]
     if "printable_width" in raw:
         fields["printable_width"] = int(raw["printable_width"])
     if "printable_height" in raw:

@@ -116,13 +116,17 @@ def convert(
     # Validate compatibility
     _validate_compatibility(label_spec, model_spec, options)
 
+    # Each image is one page of a single job (Brother's QL-800/810W/820NWB Raster
+    # Command Reference v1.01, p. 5): every page but the last ends with 0x0C, the
+    # last with 0x1A. A job with no page would initialise the printer and print
+    # nothing.
+    sources = list(images)
+    if not sources:
+        raise ValueError("No images to print")
+
     # Initialize printer
     _initialize_printer(qlr)
 
-    # Each image is one page of a single job (Brother's QL-800/810W/820NWB Raster
-    # Command Reference v1.01, p. 5): every page but the last ends with 0x0C, the
-    # last with 0x1A.
-    sources = list(images)
     for index, image_source in enumerate(sources):
         last_page = index == len(sources) - 1
         # Load and prepare image
@@ -164,8 +168,16 @@ def _parse_options(kwargs: dict[str, Any]) -> dict[str, Any]:
         "offset_x": kwargs.get("offset_x", 0),
     }
 
-    # Convert threshold from percentage to 0-255
-    threshold_pct = 100.0 - options["threshold"]
+    # Convert threshold from percentage to 0-255. Outside 0-100 it inverts the image
+    # (150 prints a white image as a solid black label) or prints nothing.
+    threshold = options["threshold"]
+    if (
+        isinstance(threshold, bool)
+        or not isinstance(threshold, int | float)
+        or not 0 <= threshold <= 100
+    ):
+        raise ValueError(f"Invalid threshold: {threshold!r}; use 0 to 100 (percent)")
+    threshold_pct = 100.0 - threshold
     options["threshold"] = min(255, max(0, int(threshold_pct / 100.0 * 255)))
 
     # Validate rotate
@@ -212,6 +224,13 @@ def _validate_compatibility(
             f"Red/black printing not supported on {model_spec.identifier}"
         )
 
+    # 600 DPI is a bit of the expanded mode command (ESC i K). A model without it would
+    # be sent the doubled rows with no 600 DPI flag and print twice the length.
+    if options["dpi_600"] and not model_spec.has_expanded_mode:
+        raise BrotherQLUnsupportedCmd(
+            f"600 DPI printing not supported on {model_spec.identifier}"
+        )
+
     # Check compression support
     if options["compress"] and not model_spec.has_compression:
         logger.warning("Compression not supported on %s", model_spec.identifier)
@@ -241,6 +260,21 @@ def _process_endless(
     if options["rotate"] != "auto" and options["rotate"] != 0:
         im = im.rotate(float(options["rotate"]), expand=True)
 
+    # The job's length, checked BEFORE the resize: a thin, tall upload scales up by the
+    # width ratio (10 x 20000 px becomes 696 x 1,392,000), and the model's maximum
+    # length is all the tape it can print. At 600 DPI there are twice the rows.
+    scale = 2 if options["dpi_600"] else 1
+    target_width = label_spec.printable_width * scale
+    rows = im.size[1]
+    if im.size[0] != target_width:
+        rows = int(im.size[1] * target_width / im.size[0])
+    max_rows = model_spec.min_max_length_dots[1] * scale
+    if rows > max_rows:
+        raise ValueError(
+            f"Image prints {rows} dots long; {model_spec.identifier} prints at most "
+            f"{max_rows} on endless tape"
+        )
+
     # Resize to label width. At 600 DPI resize_image scales to twice the width and
     # halves it across, so the rows keep twice the density along the tape.
     im = resize_image(im, (label_spec.printable_width, im.size[1]), options["dpi_600"])
@@ -252,7 +286,8 @@ def _process_endless(
             model_spec.pixel_width,
             im.size[1],
             label_spec.printable_width,
-            label_spec.right_margin_dots,
+            # The model's head offset applies to every label, as it does for die-cut.
+            label_spec.right_margin_dots + model_spec.additional_offset_r,
             model_spec.identifier,
             label_spec.identifier,
             options["offset_x"],
