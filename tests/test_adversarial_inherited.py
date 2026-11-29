@@ -55,7 +55,9 @@ def _raster_number(data: bytes) -> int:
 
 
 def test_control_green():
-    data = convert(BrotherQLRaster("QL-810W"), [Image.new("RGB", (696, 271), "white")], "62x29")
+    data = convert(
+        BrotherQLRaster("QL-810W"), [Image.new("RGB", (696, 271), "white")], "62x29"
+    )
     assert _raster_number(data) == 271
     assert len(_ql_rows(data)) == 271
     assert _dots(data) == 0
@@ -155,7 +157,9 @@ def test_compression_does_not_leak_into_the_next_job():
     data = convert(qlr, [Image.new("L", (696, 271), 255)], "62x29", compress=False)
     assert b"M\x02" not in data
     rows = _ql_rows(data)
-    assert all(len(r) == 90 for r in rows), f"row length {len(rows[0])}, ESC @ reset the printer to uncompressed"
+    assert all(len(r) == 90 for r in rows), (
+        f"row length {len(rows[0])}, ESC @ reset the printer to uncompressed"
+    )
 
 
 def test_endless_job_longer_than_the_model_maximum_is_refused():
@@ -195,7 +199,11 @@ def test_threshold_outside_0_to_100_is_refused():
 
 def test_label_kind_typo_is_refused_at_load(tmp_path):
     path = tmp_path / "labels.json"
-    path.write_text(json.dumps({"my62": {"width_mm": 62, "printable_width": 696, "kind": "Endless"}}))
+    path.write_text(
+        json.dumps(
+            {"my62": {"width_mm": 62, "printable_width": 696, "kind": "Endless"}}
+        )
+    )
     with pytest.raises(ValueError):
         load_labels_from(path)
     assert get_label("my62") is None
@@ -204,17 +212,31 @@ def test_label_kind_typo_is_refused_at_load(tmp_path):
 def test_lowercase_model_key_is_reachable_or_refused(tmp_path):
     path = tmp_path / "models.json"
     path.write_text(
-        json.dumps({"ql-1110nwb": {"name": "QL-1110NWB", "min_max_length_dots": [150, 35433], "bytes_per_row": 162}})
+        json.dumps(
+            {
+                "ql-1110nwb": {
+                    "name": "QL-1110NWB",
+                    "min_max_length_dots": [150, 35433],
+                    "bytes_per_row": 162,
+                }
+            }
+        )
     )
     try:
         load_models_from(path)
     except ValueError:
         return
-    assert get_model("QL-1110NWB") is not None, "loaded silently, unreachable by any spelling"
+    assert get_model("QL-1110NWB") is not None, (
+        "loaded silently, unreachable by any spelling"
+    )
 
 
 def test_malformed_positioning_is_refused_at_load(tmp_path):
     path = tmp_path / "models.json"
-    path.write_text(json.dumps({"QL-810W": {"positioning": {"23x23": {"standard_position": "450"}}}}))
+    path.write_text(
+        json.dumps(
+            {"QL-810W": {"positioning": {"23x23": {"standard_position": "450"}}}}
+        )
+    )
     with pytest.raises(ValueError):
         load_models_from(path)

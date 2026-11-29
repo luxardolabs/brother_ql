@@ -237,7 +237,14 @@ def _validate_compatibility(
 
 # Modes Image.reduce() averages correctly; an alpha image is reduced premultiplied, so
 # its transparent pixels' hidden colour does not bleed into the edges.
-_REDUCIBLE = {"L": "L", "RGB": "RGB", "CMYK": "CMYK", "F": "F", "LA": "La", "RGBA": "RGBa"}
+_REDUCIBLE = {
+    "L": "L",
+    "RGB": "RGB",
+    "CMYK": "CMYK",
+    "F": "F",
+    "LA": "La",
+    "RGBA": "RGBa",
+}
 
 
 def _fit_source(

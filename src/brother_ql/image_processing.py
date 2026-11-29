@@ -121,11 +121,9 @@ def prepare_image_mode(im: Image.Image, red: bool = False) -> Image.Image:
     # convert("L") clips it at 255, so all but the darkest ink turns white.
     # Mode "I" is also what ImageMath and L.convert("I") make, holding 0-255: it is
     # scaled only when its values show it is wider than 8 bits.
-    if im.mode in _WIDE_INT_MODES or (im.mode == "I" and im.getextrema()[1] > 255):
+    if im.mode in _WIDE_INT_MODES or (im.mode == "I" and _band_max(im) > 255):
         im = im.convert("I").point(lambda v: v * (1 / 257)).convert("L")
-    elif im.mode == "I":
-        im = im.convert("L")
-    elif im.mode == "F":
+    elif im.mode in ("I", "F"):
         im = im.convert("L")
 
     # A transparent palette index or colour key (GIF, PNG tRNS) is background, not ink.
@@ -154,6 +152,19 @@ def prepare_image_mode(im: Image.Image, red: bool = False) -> Image.Image:
 
 
 _WIDE_INT_MODES = ("I;16", "I;16L", "I;16B", "I;16N")
+
+
+def _band_max(im: Image.Image) -> float:
+    """The largest value in a single-band image.
+
+    getextrema() gives (min, max) for one band and a (min, max) pair per band for
+    several, so a multi-band image is refused rather than misread.
+    """
+    extrema = im.getextrema()
+    high = extrema[1]
+    if isinstance(high, tuple):
+        raise ValueError(f"Expected a single-band image, got mode {im.mode}")
+    return high
 
 
 def rotate_image(

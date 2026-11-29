@@ -102,9 +102,8 @@ def _spec_from_json(
     # get_model looks a model up by its canonical name (upper case, `-`), so the entry
     # is stored under that name; a `name` naming another model is refused, since the
     # entry could then never be found by either.
-    if "name" in raw:
-        if canonical_model_name(str(raw["name"])) != model_id:
-            raise ValueError(f"name {raw['name']!r} does not match its key")
+    if "name" in raw and canonical_model_name(str(raw["name"])) != model_id:
+        raise ValueError(f"name {raw['name']!r} does not match its key")
     fields["name"] = model_id
     if "min_max_length_dots" in raw:
         low, high = raw["min_max_length_dots"]

@@ -56,7 +56,9 @@ def _ink_rows(data):
 
 
 def test_control_green():
-    data = convert(BrotherQLRaster("QL-810W"), [Image.new("L", (696, 271), 255)], "62x29")
+    data = convert(
+        BrotherQLRaster("QL-810W"), [Image.new("L", (696, 271), 255)], "62x29"
+    )
     assert len(_ql_rows(data)) == 271
     assert _ink_rows(data) == 0
 
@@ -114,7 +116,9 @@ def test_sub_limit_rgba_upload_does_not_cost_a_gigabyte(tmp_path):
     except ValueError:
         return  # refused before decoding: correct
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024
-    assert peak - before < 700, f"peak grew {peak - before} MB for a {path.stat().st_size} byte upload"
+    assert peak - before < 700, (
+        f"peak grew {peak - before} MB for a {path.stat().st_size} byte upload"
+    )
 
 
 # --- 2. data integrity ----------------------------------------------------------
@@ -154,7 +158,9 @@ def test_label_override_restricted_to_lowercase_model_is_usable(tmp_path):
 
 def test_cli_labels_for_lowercase_model_lists_its_restricted_labels():
     # `convert --model ql-1050 --label 102` works; `labels --model ql-1050` hides 102.
-    result = CliRunner().invoke(main, ["--no-user-config", "labels", "--model", "ql-1050"])
+    result = CliRunner().invoke(
+        main, ["--no-user-config", "labels", "--model", "ql-1050"]
+    )
     assert result.exit_code == 0
     ids = [line.split()[0] for line in result.output.splitlines() if line.strip()]
     assert "102" in ids and "102x51" in ids, result.output
