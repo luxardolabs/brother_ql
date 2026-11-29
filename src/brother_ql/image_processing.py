@@ -11,7 +11,7 @@ import logging
 from collections.abc import Callable
 from pathlib import Path
 
-from PIL import Image, ImageChops, ImageOps
+from PIL import Image, ImageChops, ImageMath, ImageOps
 
 logger = logging.getLogger(__name__)
 
@@ -101,7 +101,9 @@ def load_image(image: Image.Image | str | Path) -> Image.Image:
 
 
 #: The file formats load_image opens: raster formats, each decoded by Pillow itself.
-IMAGE_FORMATS = ("PNG", "JPEG", "GIF", "BMP", "TIFF", "WEBP", "PPM")
+#: MPO is a JPEG carrying more pictures (phones and cameras write it), read by the JPEG
+#: decoder.
+IMAGE_FORMATS = ("PNG", "JPEG", "MPO", "GIF", "BMP", "TIFF", "WEBP", "PPM")
 
 
 def _check_pixels(im: Image.Image) -> None:
@@ -139,7 +141,14 @@ def prepare_image_mode(im: Image.Image, red: bool = False) -> Image.Image:
     # Mode "I" is also what ImageMath and L.convert("I") make, holding 0-255: it is
     # scaled only when its values show it is wider than 8 bits.
     if im.mode in _WIDE_INT_MODES or (im.mode == "I" and _band_max(im) > 255):
-        im = im.convert("I").point(lambda v: v * (1 / 257)).convert("L")
+        wide = im.convert("I")
+        key = im.info.get("transparency")
+        im = wide.point(lambda v: v * (1 / 257)).convert("L")
+        # The colour key is a 16-bit value: it matches the unscaled pixels, so the
+        # mask is taken from them and the scaled image carries it as alpha.
+        if isinstance(key, int):
+            mask = ImageMath.lambda_eval(lambda a: (a["px"] != key) * 255, px=wide)
+            im.putalpha(mask.convert("L"))
     elif im.mode in ("I", "F"):
         im = im.convert("L")
 
@@ -153,10 +162,12 @@ def prepare_image_mode(im: Image.Image, red: bool = False) -> Image.Image:
 
     # Handle transparency
     if im.mode in ("LA", "PA", "RGBA", "RGBa"):
-        # Place on white background
-        im = im.convert("RGBA")
+        # Place on a white background. The alpha band is the only copy taken: split()
+        # would copy every band.
+        if im.mode != "RGBA":
+            im = im.convert("RGBA")
         bg = Image.new("RGB", im.size, (255, 255, 255))
-        bg.paste(im, mask=im.split()[-1])
+        bg.paste(im, mask=im.getchannel("A"))
         im = bg
     # Handle palette images (GIF)
     elif im.mode == "P":

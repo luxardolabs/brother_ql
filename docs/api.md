@@ -1,6 +1,6 @@
 # API reference
 
-*Last grounded: 2026-11-28 — brother_ql 2.1.0.*
+*Last grounded: 2026-11-29 — brother_ql 2.1.0.*
 
 ## Core functions
 
@@ -21,7 +21,7 @@ Convert images to printer instructions: one job, one page per image.
 **Parameters**
 
 - `qlr`: `BrotherQLRaster` instance
-- `images`: list of PIL Images, filenames, or `Path` objects; each is one page, every page but the last ends with `0x0C` and the last with `0x1A`
+- `images`: list of PIL Images, filenames, or `Path` objects, or one of them alone; each is one page, every page but the last ends with `0x0C` and the last with `0x1A`
 - `label`: label identifier string (e.g. `'62x29'`)
 - `**options`: see [Conversion options](usage.md#conversion-options)
 
@@ -29,7 +29,7 @@ Convert images to printer instructions: one job, one page per image.
 
 **Raises**
 
-- `ValueError`: invalid label, unknown model, an unknown `cut` value, or an image that cannot be loaded
+- `ValueError`: invalid label, unknown model, a label wider than the model's head, an invalid option (a `cut`, `rotate` or `threshold` outside its values, an `offset_x` that is not a whole number, or a `dither`, `red`, `hq`, `compress` or `dpi_600` that is not `True` or `False`), or an image that cannot be loaded, is in a format outside `IMAGE_FORMATS`, is empty, or is too large for the label
 - `BrotherQLUnsupportedCmd`: feature not supported by the printer
 
 ## Lookups

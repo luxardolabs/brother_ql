@@ -59,11 +59,18 @@ def test_control_green():
 # --- 1. security: memory ---------------------------------------------------------
 
 # The child writes a raw PNG row by row (tiny memory), then measures how far one
-# convert() call raises the process's peak RSS. Run in a subprocess so earlier tests'
-# peaks do not hide the growth.
+# convert() call raises its own peak RSS, VmHWM. ru_maxrss is not used: Linux carries
+# the parent's peak through fork and exec, so pytest's peak would hide the growth.
 _CHILD = r"""
-import resource, struct, sys, zlib
+import struct, sys, zlib
 from brother_ql import BrotherQLRaster, convert
+
+def hwm():
+    with open("/proc/self/status") as f:
+        for line in f:
+            if line.startswith("VmHWM:"):
+                return int(line.split()[1]) // 1024
+    raise RuntimeError("no VmHWM in /proc/self/status")
 
 def chunk(tag, data):
     c = struct.pack(">I", len(data)) + tag + data
@@ -92,14 +99,13 @@ elif kind == "i16_wide":
     # 9000 x 9000 16-bit grayscale (a scanner's PNG)
     w = h = 9000
     write_png(path, w, h, 16, 0, b"\xff\xff" * w)
-before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024
+before = hwm()
 try:
     convert(BrotherQLRaster("QL-810W"), [path], "62")
     outcome = "accepted"
 except ValueError as e:
     outcome = "refused: " + str(e)[:60]
-peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024
-print(peak - before, outcome)
+print(hwm() - before, outcome)
 """
 
 
@@ -115,25 +121,22 @@ def _growth(kind, tmp_path):
 
 
 def test_overlong_endless_rgba_is_refused_before_it_costs_a_gigabyte(tmp_path):
-    # The endless length cap sits in _process_endless, AFTER prepare_image_mode has
-    # composited the full-size RGBA onto a white RGB canvas. A 700 x 127,000 RGBA
-    # upload (under MAX_IMAGE_PIXELS) is refused for its length only after peaking
-    # ~1 GB. _fit_source (the round-2 fix) only reduces images WIDER than the label.
+    # A 700 x 127,000 RGBA upload (under MAX_IMAGE_PIXELS) is too long for any
+    # endless job: it is refused from its size, before a full-size copy is made.
     grew, outcome = _growth("rgba_tall", tmp_path)
     assert outcome.startswith("refused")
     assert grew < 700, f"peak grew {grew} MB for an upload that is refused ({outcome})"
 
 
 def test_wide_transparent_palette_upload_does_not_cost_a_gigabyte(tmp_path):
-    # _REDUCIBLE leaves out "P": a 9000 x 9000 GIF/PNG with a transparent index goes
-    # P -> RGBA (324 MB) -> RGB canvas + alpha band at full size, the same shape as
-    # round 2's RGBA finding, which kept its 700 MB bound.
+    # A 9000 x 9000 GIF/PNG with a transparent index would be 324 MB as RGBA, then an
+    # RGB canvas and an alpha band, at full size.
     grew, outcome = _growth("p_trns_wide", tmp_path)
     assert grew < 700, f"peak grew {grew} MB ({outcome})"
 
 
 def test_wide_16bit_grayscale_upload_does_not_cost_a_gigabyte(tmp_path):
-    # _REDUCIBLE leaves out "I;16": 162 MB decoded -> "I" (324 MB) -> point (324 MB).
+    # 162 MB decoded would become "I" (324 MB), then point() (324 MB), at full size.
     grew, outcome = _growth("i16_wide", tmp_path)
     assert grew < 700, f"peak grew {grew} MB ({outcome})"
 

@@ -58,7 +58,7 @@ logger = logging.getLogger(__name__)
 
 def convert(
     qlr: BrotherQLRaster,
-    images: list[Image.Image | str | Path],
+    images: list[Image.Image | str | Path] | Image.Image | str | Path,
     label: str,
     **kwargs: Any,
 ) -> bytes:
@@ -71,7 +71,8 @@ def convert(
 
     Args:
         qlr: BrotherQLRaster instance configured for target printer
-        images: List of images to print (PIL Images, filenames, or Paths)
+        images: List of images to print (PIL Images, filenames, or Paths), or one
+            of them alone
         label: Label identifier (e.g., '23x23', '62')
         **kwargs: Additional options
 
@@ -120,7 +121,11 @@ def convert(
     # Command Reference v1.01, p. 5): every page but the last ends with 0x0C, the
     # last with 0x1A. A job with no page would initialise the printer and print
     # nothing.
-    sources = list(images)
+    # A lone image or path is one page; iterating a path string would take its letters.
+    if isinstance(images, Image.Image | str | Path):
+        sources: list[Image.Image | str | Path] = [images]
+    else:
+        sources = list(images)
     if not sources:
         raise ValueError("No images to print")
 
@@ -130,8 +135,8 @@ def convert(
     for index, image_source in enumerate(sources):
         last_page = index == len(sources) - 1
         # Load and prepare image
-        im = load_image(image_source)
-        im = _bound_source(im, label_spec, model_spec, options)
+        # No name holds the loaded image, so the gate can release it once shrunk.
+        im = _bound_source(load_image(image_source), label_spec, model_spec, options)
         im = prepare_image_mode(im, options["red"])
 
         # Process based on label type
@@ -169,6 +174,11 @@ def _parse_options(kwargs: dict[str, Any]) -> dict[str, Any]:
         "offset_x": kwargs.get("offset_x", 0),
     }
 
+    # A form or query string sends "false", which is truthy: only a real bool is read.
+    for flag in _BOOL_OPTIONS:
+        if not isinstance(options[flag], bool):
+            raise ValueError(f"Invalid {flag}: {options[flag]!r}; use True or False")
+
     # Convert threshold from percentage to 0-255. Outside 0-100 it inverts the image
     # (150 prints a white image as a solid black label) or prints nothing.
     threshold = options["threshold"]
@@ -183,7 +193,8 @@ def _parse_options(kwargs: dict[str, Any]) -> dict[str, Any]:
 
     rotate = options["rotate"]
     # Degrees given as text ("90", the CLI's and a form's spelling) are read as a number.
-    if isinstance(rotate, str) and rotate.lstrip("-").isdigit():
+    # isdecimal, not isdigit: "²" is a digit that int() refuses.
+    if isinstance(rotate, str) and rotate.lstrip("-").isdecimal():
         rotate = int(rotate)
     if rotate != "auto":
         if not _is_whole_number(rotate) or rotate not in (0, 90, 180, 270):
@@ -204,6 +215,8 @@ def _is_whole_number(value: object) -> bool:
     """An int, not a bool (which Python counts as one) and not a numeric string."""
     return isinstance(value, int) and not isinstance(value, bool)
 
+
+_BOOL_OPTIONS = ("dither", "compress", "red", "dpi_600", "hq")
 
 CUT_MODES = ("each", "end", "none")
 
@@ -229,6 +242,12 @@ def _validate_compatibility(
     if not label_spec.allows_model(model_spec.identifier):
         raise ValueError(
             f"Label {label_spec.identifier} not compatible with {model_spec.identifier}"
+        )
+    # A label wider than the head cannot be printed: refused before the image is read.
+    if label_spec.printable_width > model_spec.pixel_width:
+        raise ValueError(
+            f"Label {label_spec.identifier} ({label_spec.printable_width} dots) is "
+            f"wider than {model_spec.identifier}'s head ({model_spec.pixel_width} dots)"
         )
 
     # Check two-color support
@@ -270,9 +289,10 @@ def _bound_source(
       keeps the pixel count), so a larger image is refused, as it would be later;
     - an endless job's printed length is checked against the model's maximum, in the
       frame the explicit rotation gives, so an over-long upload is refused unread;
-    - an endless image wider than twice the label (after that rotation) is shrunk to
-      twice the label's width, in its own mode, so the later resize and mode
-      preparation work on a small image. Narrower images pass through untouched.
+    - an endless image wider than the label (after that rotation) is shrunk to the
+      label's width, in its own mode: it is the size the final resize would give it,
+      and mode preparation's copies are then no larger than the printed label.
+      Narrower images pass through untouched.
     """
     scale = 2 if options["dpi_600"] else 1
     width, height = im.size
@@ -292,14 +312,11 @@ def _bound_source(
     across, along = (height, width) if turned else (width, height)
 
     target = label_spec.printable_width * scale
-    shrink = across > 2 * target
+    # The rows the resize to the label's width makes (resize_image's own arithmetic).
+    rows = along if across == target else max(1, int(along * (target / across)))
+    shrink = across > target
     if shrink:
-        along = max(1, round(along * 2 * target / across))
-        across = 2 * target
-
-    # The rows the final resize to the label's width will make (resize_image's own
-    # arithmetic), from the size it will be given.
-    rows = along if across == target else int(along * (target / across))
+        along, across = rows, target
     max_rows = model_spec.min_max_length_dots[1] * scale
     if rows > max_rows:
         raise ValueError(
@@ -317,8 +334,54 @@ def _bound_source(
         return im.resize(size, Image.Resampling.NEAREST)
     if im.mode in _BOX_ONLY_MODES:
         return im.resize(size, Image.Resampling.BOX)
-    # RGBA and LA are resampled premultiplied.
+    if im.mode in _ALPHA_MODES:
+        held = [im]
+        del im
+        return _shrink_alpha_in_bands(held, size)
     return im.resize(size, Image.Resampling.LANCZOS, reducing_gap=2.0)
+
+
+# Pillow resamples these premultiplied, by first copying the whole image.
+_ALPHA_MODES = ("LA", "RGBA")
+_PREMULTIPLIED = {"LA": "La", "RGBA": "RGBa"}
+
+# Rows (or columns) resampled at a time: a band's premultiplied copy is all that is
+# copied at once.
+_BAND = 512
+
+
+def _shrink_alpha_in_bands(
+    held: list[Image.Image], size: tuple[int, int]
+) -> Image.Image:
+    """Shrink an RGBA or LA image to `size` with LANCZOS, a band at a time.
+
+    This is Pillow's own resample of an alpha image, done in bands: premultiply once,
+    resample the width, then the height, then divide the alpha back out. A width-only
+    pass mixes pixels within a row and a height-only one within a column, so each pass
+    is exact band by band. The image is taken out of `held` and released after the
+    first pass: the caller passes the only reference, so the source and the second
+    pass's copies are never in memory together.
+    """
+    im = held.pop()
+    mode = im.mode
+    premultiplied = _PREMULTIPLIED[mode]
+    width, height = size
+    lanczos = Image.Resampling.LANCZOS
+
+    narrow = Image.new(premultiplied, (width, im.height))
+    for top in range(0, im.height, _BAND):
+        band = im.crop((0, top, im.width, min(top + _BAND, im.height)))
+        narrow.paste(
+            band.convert(premultiplied).resize((width, band.height), lanczos), (0, top)
+        )
+    del im, band
+
+    out = Image.new(premultiplied, (width, height))
+    for left in range(0, width, _BAND):
+        band = narrow.crop((left, 0, min(left + _BAND, width), narrow.height))
+        out.paste(band.resize((band.width, height), lanczos), (left, 0))
+    del narrow, band
+    return out.convert(mode)
 
 
 def _initialize_printer(qlr: BrotherQLRaster) -> None:

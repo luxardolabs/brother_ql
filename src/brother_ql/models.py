@@ -163,6 +163,19 @@ def canonical_model_name(name: str) -> str:
     return name.upper().replace("_", "-")
 
 
+# standard_position is the one setting convert() reads; the others record the
+# measurements it was taken from.
+_POSITIONING_SETTINGS = frozenset(
+    {
+        "standard_position",
+        "full_bleed_center",
+        "physical_label_start",
+        "physical_label_end",
+        "physical_label_center",
+    }
+)
+
+
 def _positioning_from_json(raw: object) -> dict[str, dict[str, int]]:
     """Positioning overrides as {label id: {setting: dots}}, refused when malformed.
 
@@ -175,6 +188,12 @@ def _positioning_from_json(raw: object) -> dict[str, dict[str, int]]:
     for label_id, settings in raw.items():
         if not isinstance(settings, dict):
             raise ValueError(f"positioning for {label_id!r} must be an object")
+        unknown = sorted(set(settings) - _POSITIONING_SETTINGS)
+        if unknown:
+            raise ValueError(
+                f"positioning for {label_id!r}: unknown setting(s) {unknown}; "
+                f"use {sorted(_POSITIONING_SETTINGS)}"
+            )
         for key, value in settings.items():
             if isinstance(value, bool) or not isinstance(value, int):
                 raise ValueError(

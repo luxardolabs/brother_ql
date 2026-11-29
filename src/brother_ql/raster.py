@@ -68,7 +68,9 @@ class BrotherQLRaster:
         # command is chosen by the name's prefix.
         self.model = model_spec.name
         self._model_spec = model_spec
-        self.data = b""
+        # Appended to in place: a bytes attribute would copy the whole job on every
+        # command, so a job's cost would grow with the square of its pages.
+        self._data = bytearray()
         self._pquality = True
         self.page_number = 0
         self.cut_at_end = True
@@ -81,6 +83,15 @@ class BrotherQLRaster:
         self._mtype: bytes | None = None
         self._mwidth: bytes | None = None
         self._mlength: bytes | None = None
+
+    @property
+    def data(self) -> bytes:
+        """The instructions added so far, as bytes ready to send."""
+        return bytes(self._data)
+
+    @data.setter
+    def data(self, value: bytes) -> None:
+        self._data = bytearray(value)
 
     def _warn(self, problem: str, kind: type = BrotherQLRasterError) -> None:
         """
@@ -163,11 +174,11 @@ class BrotherQLRaster:
         """
         self.page_number = 0
         self._compression = False
-        self.data += b"\x1b\x40"  # ESC @
+        self._data += b"\x1b\x40"  # ESC @
 
     def add_status_information(self) -> None:
         """Request status information (ESC i S)."""
-        self.data += b"\x1b\x69\x53"  # ESC i S
+        self._data += b"\x1b\x69\x53"  # ESC i S
 
     def add_switch_mode(self) -> None:
         """
@@ -181,11 +192,11 @@ class BrotherQLRaster:
                 "that doesn't support the command."
             )
             return
-        self.data += b"\x1b\x69\x61\x01"  # ESC i a
+        self._data += b"\x1b\x69\x61\x01"  # ESC i a
 
     def add_invalidate(self) -> None:
         """Clear command buffer with null bytes."""
-        self.data += b"\x00" * 200
+        self._data += b"\x00" * 200
 
     def add_media_and_quality(self, rnumber: int) -> None:
         """
@@ -194,7 +205,7 @@ class BrotherQLRaster:
         Args:
             rnumber: Raster number
         """
-        self.data += b"\x1b\x69\x7a"  # ESC i z
+        self._data += b"\x1b\x69\x7a"  # ESC i z
 
         valid_flags = 0x80
         valid_flags |= (self._mtype is not None) << 1
@@ -202,13 +213,13 @@ class BrotherQLRaster:
         valid_flags |= (self._mlength is not None) << 3
         valid_flags |= self._pquality << 6
 
-        self.data += bytes([valid_flags])
+        self._data += bytes([valid_flags])
 
         vals = [self._mtype, self._mwidth, self._mlength]
-        self.data += b"".join(b"\x00" if val is None else val for val in vals)
-        self.data += struct.pack("<L", rnumber)
-        self.data += bytes([0 if self.page_number == 0 else 1])
-        self.data += b"\x00"
+        self._data += b"".join(b"\x00" if val is None else val for val in vals)
+        self._data += struct.pack("<L", rnumber)
+        self._data += bytes([0 if self.page_number == 0 else 1])
+        self._data += b"\x00"
 
     def add_autocut(self, autocut: bool = False) -> None:
         """
@@ -222,8 +233,8 @@ class BrotherQLRaster:
                 "Trying to call add_autocut with a printer that doesn't support it"
             )
             return
-        self.data += b"\x1b\x69\x4d"  # ESC i M
-        self.data += bytes([autocut << 6])
+        self._data += b"\x1b\x69\x4d"  # ESC i M
+        self._data += bytes([autocut << 6])
 
     def add_cut_every(self, n: int = 1) -> None:
         """
@@ -245,8 +256,8 @@ class BrotherQLRaster:
                 "Trying to call add_cut_every with a printer that doesn't support it"
             )
             return
-        self.data += b"\x1b\x69\x41"  # ESC i A
-        self.data += bytes([n])
+        self._data += b"\x1b\x69\x41"  # ESC i A
+        self._data += bytes([n])
 
     def add_expanded_mode(self) -> None:
         """Add expanded mode settings (DPI/cutting/two-color)."""
@@ -263,14 +274,14 @@ class BrotherQLRaster:
             )
             return
 
-        self.data += b"\x1b\x69\x4b"  # ESC i K
+        self._data += b"\x1b\x69\x4b"  # ESC i K
 
         flags = 0x00
         flags |= self.cut_at_end << 3
         flags |= self.dpi_600 << 6
         flags |= self.two_color_printing << 0
 
-        self.data += bytes([flags])
+        self._data += bytes([flags])
 
     def add_margins(self, dots: int = 0x23) -> None:
         """
@@ -279,8 +290,8 @@ class BrotherQLRaster:
         Args:
             dots: Margin size in dots
         """
-        self.data += b"\x1b\x69\x64"  # ESC i d
-        self.data += struct.pack("<H", dots)
+        self._data += b"\x1b\x69\x64"  # ESC i d
+        self._data += struct.pack("<H", dots)
 
     def add_compression(self, compression: bool = True) -> None:
         """
@@ -300,8 +311,8 @@ class BrotherQLRaster:
             return
 
         self._compression = compression
-        self.data += b"\x4d"  # M
-        self.data += bytes([compression << 1])
+        self._data += b"\x4d"  # M
+        self._data += bytes([compression << 1])
 
     def get_pixel_width(self) -> int:
         """
@@ -378,7 +389,7 @@ class BrotherQLRaster:
                 file_str.write(row)
             start += row_len
 
-        self.data += file_str.getvalue()
+        self._data += file_str.getvalue()
 
     def add_print(self, last_page: bool = True) -> None:
         """
@@ -393,7 +404,7 @@ class BrotherQLRaster:
             last_page: If True, adds EOF marker. If False, adds form feed.
         """
         if last_page:
-            self.data += b"\x1a"  # 0x1A = ^Z = SUB; here: EOF = End of File
+            self._data += b"\x1a"  # 0x1A = ^Z = SUB; here: EOF = End of File
         else:
-            self.data += b"\x0c"  # 0x0C = FF = Form Feed
+            self._data += b"\x0c"  # 0x0C = FF = Form Feed
         self.page_number += 1

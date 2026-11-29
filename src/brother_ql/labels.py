@@ -212,11 +212,21 @@ def _dots(value: object, key: str) -> int:
     return value
 
 
+# The media width and length are one byte each in the print information command
+# (ESC i z), in whole millimetres.
+_MAX_MM = 255
+
+
 def _millimetres(value: object, key: str) -> float:
-    """A positive length in millimetres."""
-    if isinstance(value, bool) or not isinstance(value, int | float) or value <= 0:
+    """A length in millimetres, above 0 and at most 255 (JSON's 1e999 is infinity)."""
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int | float)
+        or not 0 < value <= _MAX_MM
+    ):
         raise ValueError(
-            f"{key} must be a positive number of millimetres, not {value!r}"
+            f"{key} must be a number of millimetres above 0 and at most {_MAX_MM}, "
+            f"not {value!r}"
         )
     return float(value)
 

@@ -51,7 +51,7 @@ The `brother-ql` command adds a fourth way, for people rather than programs: it 
 - **Mistakes are loud.** A malformed entry raises an error naming the file, the identifier and what is wrong; a path that does not exist is an error, not a silent skip. Neither is swallowed, because a skipped definition resurfaces much later as a confusing "Unknown label identifier". Malformed means any of these:
   - a key the definition does not have (a misspelt `feed_margni` would otherwise never apply; `comment` is allowed);
   - a dot count that is not a whole number from 0 to 65535;
-  - a size in millimetres that is not a positive number;
+  - a size in millimetres that is not a number above 0 and at most 255 (the media size is one byte of the print information command);
   - a capability flag that is not JSON `true` or `false` (the string `"false"` is refused, not read as true);
   - a top level that is not an object.
 - **A file applies whole or not at all.** When any entry is refused, none of the file's entries are applied, so a service that logs the error and carries on prints with the definitions it had.
@@ -119,7 +119,7 @@ If labels print off-center, override the positioning for that model. Because mer
 export BROTHER_QL_MODELS=/path/to/models.json
 ```
 
-`standard_position` is the X position in the 720-pixel raster buffer — see [Advanced](advanced.md#3-label-positioning-within-buffer).
+A positioning entry takes `standard_position`, the one setting the conversion reads, and the measurements it was taken from (`full_bleed_center`, `physical_label_start`, `physical_label_end`, `physical_label_center`); any other name is refused, so a misspelt setting does not load and go unread. `standard_position` is the X position in the 720-pixel raster buffer — see [Advanced](advanced.md#3-label-positioning-within-buffer).
 
 ## Why the library does not read your home directory (and the CLI does)
 

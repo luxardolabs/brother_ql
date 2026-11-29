@@ -222,7 +222,6 @@ def convert_cmd(
     The instructions are written as bytes; sending them to a printer is the
     caller's job (see the README for USB and network examples).
     """
-    angle: str | int = int(rotate) if rotate.lstrip("-").isdigit() else rotate
     if cut_at_end and not cut:
         raise click.UsageError("--cut-at-end and --no-cut contradict each other.")
     cut_mode: str | bool = "end" if cut_at_end else cut
@@ -238,7 +237,8 @@ def convert_cmd(
             compress=compress,
             dpi_600=dpi_600,
             threshold=threshold,
-            rotate=angle,
+            # convert() reads degrees given as text and refuses anything else.
+            rotate=rotate,
             offset_x=offset_x,
         )
     except (BrotherQLError, OSError, ValueError) as exc:

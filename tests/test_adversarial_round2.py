@@ -7,8 +7,9 @@ that rest on upstream's table are not kept here.
 
 import io
 import json
-import resource
 import struct
+import subprocess
+import sys
 import warnings
 import zlib
 
@@ -101,23 +102,44 @@ def _write_white_rgba_png(path, w, h):
     )
 
 
+# Measured in a child process, by its own peak RSS (VmHWM): ru_maxrss carries the
+# parent's peak through fork and exec, so pytest's peak would hide the growth.
+_MEASURE = r"""
+import sys
+from brother_ql import BrotherQLRaster, convert
+
+def hwm():
+    with open("/proc/self/status") as f:
+        for line in f:
+            if line.startswith("VmHWM:"):
+                return int(line.split()[1]) // 1024
+    raise RuntimeError("no VmHWM in /proc/self/status")
+
+before = hwm()
+try:
+    convert(BrotherQLRaster("QL-810W"), [sys.argv[1]], "62")
+    outcome = "accepted"
+except ValueError as e:
+    outcome = "refused: " + str(e)[:60]
+print(hwm() - before, outcome)
+"""
+
+
 def test_sub_limit_rgba_upload_does_not_cost_a_gigabyte(tmp_path):
     # 9000 x 9000 RGBA = 81M px, under Pillow's 89.5M limit, so it is accepted; the
-    # file is ~330 KB. Decoded it is 324 MB; load_image (decode + exif_transpose copy)
-    # and prepare_image_mode (RGBA copy + RGB canvas) hold ~3 copies at once: probe2
-    # measured a 1029 MB peak, enough to kill a 1 GB worker. The label it makes is
-    # 696 x 696 dots.
+    # file is ~330 KB and decodes to 324 MB. The label it makes is 696 x 696 dots.
     path = tmp_path / "upload.png"
     _write_white_rgba_png(path, 9000, 9000)
     assert path.stat().st_size < 1_000_000
-    before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024
-    try:
-        convert(BrotherQLRaster("QL-810W"), [path], "62")
-    except ValueError:
-        return  # refused before decoding: correct
-    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024
-    assert peak - before < 700, (
-        f"peak grew {peak - before} MB for a {path.stat().st_size} byte upload"
+    r = subprocess.run(
+        [sys.executable, "-c", _MEASURE, str(path)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    grew, outcome = r.stdout.strip().split(" ", 1)
+    assert int(grew) < 700, (
+        f"peak grew {grew} MB ({outcome}) for a {path.stat().st_size} byte upload"
     )
 
 
