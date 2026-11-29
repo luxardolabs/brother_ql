@@ -140,7 +140,7 @@ def _check_pixels(im: Image.Image) -> None:
 
 
 def prepare_image_mode(
-    im: Image.Image, red: bool = False, wide_int: bool | None = None
+    im: Image.Image, red: bool = False, scale: float | None = None
 ) -> Image.Image:
     """
     Prepare image mode for processing.
@@ -148,27 +148,23 @@ def prepare_image_mode(
     Args:
         im: Input image
         red: Whether red/black printing is enabled
-        wide_int: Whether a mode "I" image holds values wider than 8 bits; read from
-            the image when not given. A band of a larger image is given the whole
-            image's answer, so every band is scaled alike.
+        scale: The factor that brings the image's values to 0-255 (value_scale); read
+            from the image when not given. A band of a larger image is given the
+            whole image's answer, so every band is scaled alike.
 
     Returns:
-        Image in mode "1", "L" or "RGB", so the rest of the pipeline (white canvas
-        fills, thresholds) reads its values as 8-bit brightness
+        Image in mode "1" or "L", or "RGB" when printing red, so the rest of the
+        pipeline (white canvas fills, thresholds) reads its values as 8-bit brightness
     """
-    # 16- and 32-bit integer grayscale (a scanner's 16-bit PNG) runs 0-65535; a plain
-    # convert("L") clips it at 255, so all but the darkest ink turns white.
-    # Mode "I" is also what ImageMath and L.convert("I") make, holding 0-255: it is
-    # scaled only when its values show it is wider than 8 bits.
-    if wide_int is None:
-        wide_int = is_wide_int(im)
-    if wide_int:
-        wide = im.convert("I")
+    if scale is None:
+        scale = value_scale(im)
+    if scale != 1:
         key = im.info.get("transparency")
-        im = wide.point(lambda v: v * (1 / 257)).convert("L")
-        # The colour key is a 16-bit value: it matches the unscaled pixels, so the
-        # mask is taken from them and the scaled image carries it as alpha.
-        if isinstance(key, int):
+        wide = im if im.mode == "F" else im.convert("I")
+        im = wide.point(lambda v: v * scale).convert("L")
+        # A 16-bit colour key matches the unscaled pixels, so the mask is taken from
+        # them and the scaled image carries it as alpha.
+        if isinstance(key, int) and wide.mode == "I":
             mask = ImageMath.lambda_eval(lambda a: (a["px"] != key) * 255, px=wide)
             im.putalpha(mask.convert("L"))
     elif im.mode in ("I", "F"):
@@ -201,6 +197,9 @@ def prepare_image_mode(
     # Handle grayscale when printing red
     if im.mode in ("1", "L") and red:
         im = im.convert("RGB")
+    # Black-only printing reads brightness alone: one byte a pixel, not three.
+    elif im.mode == "RGB" and not red:
+        im = im.convert("L")
 
     return im
 
@@ -208,9 +207,27 @@ def prepare_image_mode(
 _WIDE_INT_MODES = ("I;16", "I;16L", "I;16B", "I;16N")
 
 
-def is_wide_int(im: Image.Image) -> bool:
-    """Whether `im` holds integers wider than 8 bits, scaled by prepare_image_mode."""
-    return im.mode in _WIDE_INT_MODES or (im.mode == "I" and _band_max(im) > 255)
+def value_scale(im: Image.Image) -> float:
+    """The factor prepare_image_mode multiplies `im`'s values by to read them as 0-255.
+
+    16-bit integer grayscale (a scanner's PNG) runs 0-65535, and a plain convert("L")
+    clips it at 255, so all but the darkest ink would turn white: it is divided by 257.
+    Mode "I" is also what ImageMath and L.convert("I") make, holding 0-255, so it is
+    scaled only when its values are wider than 8 bits. Floating-point grayscale (a
+    32-bit TIFF) holding 0.0-1.0 is multiplied by 255. Everything else is 1.
+    """
+    if im.mode in _WIDE_INT_MODES or (im.mode == "I" and _band_max(im) > 255):
+        return 1 / 257
+    if im.mode == "F":
+        low, high = im.getextrema()
+        if (
+            isinstance(low, float | int)
+            and isinstance(high, float | int)
+            and low >= 0
+            and high <= 1
+        ):
+            return 255
+    return 1
 
 
 def _band_max(im: Image.Image) -> float:
@@ -336,18 +353,12 @@ def resize_image(
     Returns:
         Resized image
     """
-    # For 600 DPI the image is scaled up to double width, then halved again below.
-    target_width = target_size[0] * 2 if dpi_600 else target_size[0]
-
-    if im.size[0] != target_width:
-        # Calculate proportional height
-        scale = target_width / im.size[0]
-        target_height = int(im.size[1] * scale)
-        im = im.resize((target_width, target_height), Image.Resampling.LANCZOS)
-        logger.info("Resized image to %sx%s", target_width, target_height)
-
-    if dpi_600:
-        # Resize back to normal width for 600 DPI
-        im = im.resize((im.size[0] // 2, im.size[1]))
-
+    # At 600 DPI the rows are twice as dense along the tape as across: the height is
+    # scaled as if the width were doubled. One resample, straight to that size.
+    width = target_size[0]
+    across = width * 2 if dpi_600 else width
+    height = int(im.size[1] * (across / im.size[0]))
+    if im.size != (width, height):
+        im = im.resize((width, height), Image.Resampling.LANCZOS)
+        logger.info("Resized image to %sx%s", width, height)
     return im

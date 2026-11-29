@@ -38,13 +38,12 @@ from brother_ql.constants import DEFAULT_THRESHOLD_PERCENT
 from brother_ql.enums import MediaType
 from brother_ql.exceptions import BrotherQLUnsupportedCmd
 from brother_ql.image_processing import (
-    is_wide_int,
     load_image,
     prepare_image_mode,
     process_monochrome,
     process_red_black,
-    resize_image,
     rotate_image,
+    value_scale,
 )
 from brother_ql.label_positioning import (
     position_image_on_label,
@@ -284,11 +283,12 @@ def _bound_and_prepare(
       keeps the pixel count), so a larger image is refused, as it would be later;
     - an endless job's printed length is checked against the model's maximum, in the
       frame the explicit rotation gives, so an over-long upload is refused unread;
-    - an endless image wider than the label (after that rotation) is prepared and
-      shrunk to the label's width a band at a time (`_prepare_in_bands`).
+    - an endless image is prepared and resampled to the size it prints at (the
+      label's width; at 600 DPI, twice the rows along the tape) a band at a time
+      (`_prepare_in_bands`), whatever its width, so no copy of it is made whole.
 
-    Every other image is label-sized already and is prepared whole. The result is in
-    mode "1", "L" or "RGB" (prepare_image_mode).
+    A die-cut image is at most the label's size and is prepared whole. The result is
+    in the mode prepare_image_mode gives: "1" or "L", or "RGB" when printing red.
     """
     scale = 2 if options["dpi_600"] else 1
     width, height = im.size
@@ -308,7 +308,8 @@ def _bound_and_prepare(
     across, along = (height, width) if turned else (width, height)
 
     target = label_spec.printable_width * scale
-    # The rows the resize to the label's width makes (resize_image's own arithmetic).
+    # The rows it prints: its length scaled as its width is to the label's (to twice
+    # the label's width at 600 DPI, so the rows are twice as dense along the tape).
     rows = along if across == target else max(1, int(along * (target / across)))
     max_rows = model_spec.min_max_length_dots[1] * scale
     if rows > max_rows:
@@ -317,9 +318,8 @@ def _bound_and_prepare(
             f"{max_rows} on endless tape"
         )
 
-    if across <= target:
-        return prepare_image_mode(im, options["red"])
-    size = (rows, target) if turned else (target, rows)
+    label_width = label_spec.printable_width
+    size = (rows, label_width) if turned else (label_width, rows)
     held = [im]
     del im
     return _prepare_in_bands(held, size, options["red"])
@@ -332,7 +332,7 @@ _BAND = 512
 def _prepare_in_bands(
     held: list[Image.Image], size: tuple[int, int], red: bool
 ) -> Image.Image:
-    """Prepare an image and shrink it to `size` with LANCZOS, a band of rows at a time.
+    """Prepare an image and resample it to `size` with LANCZOS, a band of rows at a time.
 
     Each band is prepared first (prepare_image_mode: composited on white, palette and
     colour keys resolved, 16-bit scaled), so every mode is averaged as the brightness
@@ -345,21 +345,25 @@ def _prepare_in_bands(
     im = held.pop()
     width, height = size
     lanczos = Image.Resampling.LANCZOS
-    # Whether 16-bit values are scaled is the whole image's answer, not each band's.
-    wide_int = is_wide_int(im)
+    # How values are scaled to 8 bits is the whole image's answer, not each band's.
+    scale = value_scale(im)
 
     # Every band prepares to the same mode; a 1-bit one would be resampled NEAREST, so
     # it is averaged as grayscale.
-    mode = prepare_image_mode(im.crop((0, 0, im.width, 1)), red, wide_int).mode
+    mode = prepare_image_mode(im.crop((0, 0, im.width, 1)), red, scale).mode
     mode = "L" if mode == "1" else mode
 
     narrow = Image.new(mode, (width, im.height))
     for top in range(0, im.height, _BAND):
         band = im.crop((0, top, im.width, min(top + _BAND, im.height)))
-        band = prepare_image_mode(band, red, wide_int).convert(mode)
-        narrow.paste(band.resize((width, band.height), lanczos), (0, top))
+        band = prepare_image_mode(band, red, scale).convert(mode)
+        if band.width != width:
+            band = band.resize((width, band.height), lanczos)
+        narrow.paste(band, (0, top))
     del im, band
 
+    if narrow.height == height:
+        return narrow
     return narrow.resize((width, height), lanczos)
 
 
@@ -386,11 +390,8 @@ def _process_endless(
     if options["rotate"] != "auto" and options["rotate"] != 0:
         im = im.rotate(float(options["rotate"]), expand=True)
 
-    # The printed length was checked by _bound_and_prepare, before any copy.
-
-    # Resize to label width. At 600 DPI resize_image scales to twice the width and
-    # halves it across, so the rows keep twice the density along the tape.
-    im = resize_image(im, (label_spec.printable_width, im.size[1]), options["dpi_600"])
+    # _bound_and_prepare checked the printed length and resampled the image to the
+    # label's width, with the rows' density along the tape that 600 DPI doubles.
 
     # Position on device width if needed
     if im.size[0] < model_spec.pixel_width:
