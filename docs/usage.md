@@ -1,6 +1,6 @@
 # Usage
 
-*Last grounded: 2026-09-26 — brother_ql 2.0.0.*
+*Last grounded: 2026-11-28 — brother_ql 2.1.0.*
 
 The library turns PIL images into Brother QL raster instructions. It never talks to a printer: `convert()` returns bytes and you send them (see [Sending to a printer](#sending-to-a-printer)).
 
@@ -60,7 +60,9 @@ instructions = convert(
     label='62x29',
 
     # Cutting
-    cut=True,           # Auto-cut after printing (default: True)
+    cut=True,           # True / 'each': cut after every label (default)
+                        # 'end': cut once, after the last label of the job
+                        # False / 'none': never cut
 
     # Image processing
     dither=True,        # Floyd-Steinberg dithering for photos (default: False)
@@ -78,6 +80,16 @@ instructions = convert(
     offset_x=0,         # Horizontal offset in pixels (default: 0)
 )
 ```
+
+## Several copies, one cut
+
+`convert()` prints all its images as one job, one page per image. To print N copies of a label that stay joined on the roll and are cut once after the last:
+
+```python
+instructions = convert(qlr, [img] * 50, '23x23', cut='end')
+```
+
+`cut='end'` turns the printer's auto cut off and its cut-at-end on (Brother's QL-800/810W/820NWB Raster Command Reference v1.01, p. 35). It works on endless tape too. A model with no cutter ignores it. On the CLI the same is `--cut-at-end`.
 
 ## Photo printing
 

@@ -191,7 +191,12 @@ def models_cmd() -> None:
 )
 @click.option("--red/--no-red", default=False, help="Red/black printing (QL-8xx).")
 @click.option("--dither/--no-dither", default=False, help="Dithering, for photos.")
-@click.option("--cut/--no-cut", default=True, help="Cut after printing.")
+@click.option("--cut/--no-cut", default=True, help="Cut after each label.")
+@click.option(
+    "--cut-at-end",
+    is_flag=True,
+    help="Cut once, after the last label, so the labels stay joined.",
+)
 @click.option("--compress/--no-compress", default=False, help="Compress if supported.")
 @click.option("--600dpi", "dpi_600", is_flag=True, help="600 DPI mode if supported.")
 @click.option("--threshold", default=70.0, show_default=True, help="B/W threshold %.")
@@ -205,6 +210,7 @@ def convert_cmd(
     red: bool,
     dither: bool,
     cut: bool,
+    cut_at_end: bool,
     compress: bool,
     dpi_600: bool,
     threshold: float,
@@ -217,6 +223,9 @@ def convert_cmd(
     caller's job (see the README for USB and network examples).
     """
     angle: str | int = int(rotate) if rotate.lstrip("-").isdigit() else rotate
+    if cut_at_end and not cut:
+        raise click.UsageError("--cut-at-end and --no-cut contradict each other.")
+    cut_mode: str | bool = "end" if cut_at_end else cut
     try:
         qlr = BrotherQLRaster(model)
         data = convert(
@@ -225,7 +234,7 @@ def convert_cmd(
             label_id,
             red=red,
             dither=dither,
-            cut=cut,
+            cut=cut_mode,
             compress=compress,
             dpi_600=dpi_600,
             threshold=threshold,

@@ -1,6 +1,6 @@
 # Command line
 
-*Last grounded: 2026-09-26 — brother_ql 2.0.0.*
+*Last grounded: 2026-11-28 — brother_ql 2.1.0.*
 
 Installing the package provides `brother-ql`:
 
@@ -13,6 +13,8 @@ brother-ql convert label.png --model QL-810W --label 62x29 -o out.bin
 ```
 
 `convert` writes raster instructions as bytes; sending them to a printer stays your call (see [Sending to a printer](usage.md#sending-to-a-printer)). Use `-o -` to write to stdout.
+
+Several images are one job, one page each. By default every label is cut; `--cut-at-end` cuts once, after the last label, so the labels stay joined (see [Several copies, one cut](usage.md#several-copies-one-cut)); `--no-cut` never cuts.
 
 ## Per-machine configuration
 

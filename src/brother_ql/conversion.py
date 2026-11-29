@@ -75,8 +75,13 @@ def convert(
         label: Label identifier (e.g., '23x23', '62')
         **kwargs: Additional options
 
+    All images are printed as one job: one page per image.
+
     Keyword Args:
-        cut (bool): Enable cutting after printing (default: True)
+        cut (bool|str): Where the cutter cuts (default: True). ``"each"`` (or
+            ``True``) cuts after every label; ``"end"`` cuts once, after the last
+            label of the job, so the labels stay joined; ``"none"`` (or
+            ``False``) never cuts. A model with no cutter ignores it.
         dither (bool): Use dithering for grayscale (default: False)
         compress (bool): Enable compression if supported (default: False)
         red (bool): Enable red/black printing (default: False)
@@ -114,8 +119,12 @@ def convert(
     # Initialize printer
     _initialize_printer(qlr)
 
-    # Process each image
-    for image_source in images:
+    # Each image is one page of a single job (Brother's QL-800/810W/820NWB Raster
+    # Command Reference v1.01, p. 5): every page but the last ends with 0x0C, the
+    # last with 0x1A.
+    sources = list(images)
+    for index, image_source in enumerate(sources):
+        last_page = index == len(sources) - 1
         # Load and prepare image
         im = load_image(image_source)
         im = prepare_image_mode(im, options["red"])
@@ -129,10 +138,14 @@ def convert(
         # Convert to monochrome or red/black
         if options["red"]:
             black_im, red_im = process_red_black(im, options["threshold"])
-            _configure_and_print(qlr, label_spec, black_im, red_im, options)
+            _configure_and_print(
+                qlr, label_spec, model_spec, black_im, red_im, options, last_page
+            )
         else:
             im = process_monochrome(im, options["dither"], options["threshold"])
-            _configure_and_print(qlr, label_spec, im, None, options)
+            _configure_and_print(
+                qlr, label_spec, model_spec, im, None, options, last_page
+            )
 
     return qlr.data
 
@@ -140,7 +153,7 @@ def convert(
 def _parse_options(kwargs: dict[str, Any]) -> dict[str, Any]:
     """Parse and validate conversion options."""
     options = {
-        "cut": kwargs.get("cut", True),
+        "cut": _parse_cut(kwargs.get("cut", True)),
         "dither": kwargs.get("dither", False),
         "compress": kwargs.get("compress", False),
         "red": kwargs.get("red", False),
@@ -162,6 +175,22 @@ def _parse_options(kwargs: dict[str, Any]) -> dict[str, Any]:
             raise ValueError(f"Invalid rotation: {options['rotate']}")
 
     return options
+
+
+CUT_MODES = ("each", "end", "none")
+
+
+def _parse_cut(value: object) -> str:
+    """The cut mode for a `cut` option: True is "each", False is "none"."""
+    if value is True:
+        return "each"
+    if value is False:
+        return "none"
+    if isinstance(value, str) and value in CUT_MODES:
+        return value
+    raise ValueError(
+        f"Invalid cut: {value!r}; use True, False, 'each', 'end' or 'none'"
+    )
 
 
 def _validate_compatibility(
@@ -273,13 +302,25 @@ def _process_die_cut(
 def _configure_and_print(
     qlr: BrotherQLRaster,
     label_spec: Any,
+    model_spec: Any,
     black_im: Image.Image,
     red_im: Image.Image | None,
     options: dict[str, Any],
+    last_page: bool,
 ) -> None:
-    """Configure printer settings and add raster data."""
-    # Status information
-    qlr.add_status_information()
+    """Add one page: its control codes, its raster data and its print command.
+
+    Brother's QL-800/810W/820NWB Raster Command Reference v1.01, p. 5: the control
+    codes (dynamic command mode, print information, various mode, cut each, expanded
+    mode, margin, compression) are sent at the start of every page. The status
+    request is sent once, at the start of the job (p. 36, 5.1).
+    """
+    if qlr.page_number == 0:
+        # Page 1: dynamic command mode was just switched by _initialize_printer.
+        qlr.add_status_information()
+    else:
+        with contextlib.suppress(BrotherQLUnsupportedCmd):
+            qlr.add_switch_mode()
 
     # Set media type
     if (
@@ -300,18 +341,24 @@ def _configure_and_print(
     qlr.pquality = bool(options["hq"])
     qlr.add_media_and_quality(black_im.size[1])
 
-    # Cutting configuration — a model with no cutter simply skips it.
-    if options["cut"]:
-        with contextlib.suppress(BrotherQLUnsupportedCmd):
-            qlr.add_autocut(True)
-            # Only use cut_every for endless labels
-            if label_spec.is_endless:
-                qlr.add_cut_every(1)
+    # Cutting: two separate switches (Raster Command Reference v1.01, p. 35). Auto cut
+    # (ESC i M bit 6, with ESC i A n, p. 34) cuts after every n labels; cut at end
+    # (ESC i K bit 3) cuts after the last page. The manual gives no dependency between
+    # them, so "end" is auto cut off and cut at end on. A model with no cutter is sent
+    # neither.
+    cut = options["cut"] if model_spec.has_cutting else "none"
+    if cut == "each":
+        qlr.add_autocut(True)
+        # Only use cut_every for endless labels; die-cut takes the default of 1.
+        if label_spec.is_endless:
+            qlr.add_cut_every(1)
+    elif cut == "end":
+        qlr.add_autocut(False)
 
     # Expanded mode settings
     with contextlib.suppress(BrotherQLUnsupportedCmd):
         qlr.dpi_600 = options["dpi_600"]
-        qlr.cut_at_end = options["cut"]
+        qlr.cut_at_end = cut != "none"
         qlr.two_color_printing = bool(red_im)
         qlr.add_expanded_mode()
 
@@ -329,5 +376,5 @@ def _configure_and_print(
     else:
         qlr.add_raster_data(black_im)
 
-    # Print command
-    qlr.add_print()
+    # Print command: 0x0C between pages, 0x1A after the last (p. 7)
+    qlr.add_print(last_page=last_page)

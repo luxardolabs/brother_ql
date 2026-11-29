@@ -43,7 +43,8 @@ class BrotherQLRaster:
         data: The resulting bytecode with all instructions
         exception_on_warning: If True, raise exception for unsupported instructions.
                             If False, log warning and ignore.
-        page_number: Current page number being processed
+        page_number: Pages ended so far in this job (0 on the first page); reset
+            by add_initialize, advanced by add_print
         cut_at_end: Whether to cut at the end of printing
         dpi_600: Whether to use 600 DPI mode
         two_color_printing: Whether to use two-color printing mode
@@ -221,18 +222,26 @@ class BrotherQLRaster:
 
     def add_cut_every(self, n: int = 1) -> None:
         """
-        Set cut frequency.
+        Set cut frequency (ESC i A n).
+
+        Brother's QL-800/810W/820NWB Raster Command Reference v1.01, p. 34: n is
+        1-255, and it applies only while auto cut (ESC i M) is on.
 
         Args:
-            n: Cut every n labels
+            n: Cut every n labels, 1 to 255
+
+        Raises:
+            ValueError: If n is not an integer from 1 to 255
         """
+        if isinstance(n, bool) or not isinstance(n, int) or not 1 <= n <= 255:
+            raise ValueError(f"cut every n labels takes 1 to 255, got {n!r}")
         if not self._model_spec.has_cutting:
             self._unsupported(
                 "Trying to call add_cut_every with a printer that doesn't support it"
             )
             return
         self.data += b"\x1b\x69\x41"  # ESC i A
-        self.data += bytes([n & 0xFF])
+        self.data += bytes([n])
 
     def add_expanded_mode(self) -> None:
         """Add expanded mode settings (DPI/cutting/two-color)."""
@@ -368,7 +377,12 @@ class BrotherQLRaster:
 
     def add_print(self, last_page: bool = True) -> None:
         """
-        Add print command.
+        Add print command, ending the current page.
+
+        Brother's QL-800/810W/820NWB Raster Command Reference v1.01, p. 7 and p. 31:
+        0x0C ends every page but the last of a job, 0x1A ("print command with
+        feeding") ends the last. The page counter then moves on, so the next page's
+        ESC i z marks it as not the starting page (p. 32).
 
         Args:
             last_page: If True, adds EOF marker. If False, adds form feed.
@@ -377,3 +391,4 @@ class BrotherQLRaster:
             self.data += b"\x1a"  # 0x1A = ^Z = SUB; here: EOF = End of File
         else:
             self.data += b"\x0c"  # 0x0C = FF = Form Feed
+        self.page_number += 1
