@@ -4,6 +4,50 @@ All notable changes to brother_ql. This is a **library**, so it is [SemVer](http
 
 Each released version is anchored by an annotated `v<VERSION>` git tag and a matching GitHub Release carrying that version's notes.
 
+## 2.1.0 — 2026-11-28
+
+Print N copies of a label as one job with a single cut after the last label, so the labels stay joined on the roll.
+
+### Features
+
+- **`cut="end"`: one cut, after the last label** (BROTHERQL-61). Ask for it with:
+
+  ```python
+  instructions = convert(BrotherQLRaster("QL-810W"), [img] * 50, "23x23", cut="end")
+  ```
+
+  It sends auto cut off (`ESC i M` bit 6 clear, no `ESC i A`) and cut at end on (`ESC i K` bit 3) on every page. These are two separate switches in Brother's QL-800/810W/820NWB Raster Command Reference v1.01, p. 35, and the manual states no dependency between them. `cut` now takes `True` / `"each"` (cut every label, the default), `"end"`, and `False` / `"none"`; any other value raises `ValueError`. It works on endless tape too. A model with no cutter (QL-500) is sent no cut command. On the CLI: `brother-ql convert ... --cut-at-end`.
+
+- **`convert(images=[...])` is one multi-page job** (BROTHERQL-61). It follows the reference (pp. 5, 7, 32):
+
+  - Every page except the last ends with `0x0C` and the last ends with `0x1A`.
+  - Only page 1 is marked as the starting page in `ESC i z`. `BrotherQLRaster.add_print()` now advances `page_number`, and `add_initialize()` resets it.
+  - Every page carries its own control codes, and the status request is sent once per job.
+  - Before this release, N images were N back-to-back jobs.
+
+### Fixes
+
+- **`add_cut_every(n)` refuses `n` outside 1-255** (BROTHERQL-61) with `ValueError`, instead of sending `n & 0xFF`, which turned 256 into 0. The range is p. 34 of the reference.
+
+### Infra / Ops
+
+- Fleet guards at luxarch 0.377.6, luxlint 0.84.0 and luxaudit 0.22.1 (BROTHERQL-57, -58, -59, -62), with every emitted asset re-emitted.
+- `make release` refuses a red deferred to green on any gate, and ships over a guard-leg red only when it is owner-approved and recorded under `### Known reds` (BROTHERQL-39, -60).
+- Release artifacts are built and tested with hash-pinned build tools on a digest-pinned image, and the suite runs against the installed wheel with `src/` hidden (BROTHERQL-47).
+- `onboard-guards`, `test` and `status` stop on Ctrl-C (BROTHERQL-42).
+
+### Notes
+
+- **Upgrading from 2.0.x:**
+  - One label prints byte-for-byte as in 2.0.3 for `cut=True` and `cut=False`; tests check sha256 values taken from tag v2.0.3.
+  - Several images now print as one job. With the default `cut=True` every label is still cut.
+  - Change your code only if it passes `cut` something other than `True`/`False` (for example `cut=1`): that is now refused.
+- **Not confirmed without hardware:**
+  - Whether the QL-810W actually cuts at the end with auto cut off. The reference describes the two bits separately and never ties them together.
+  - Whether a cut setting stored in the printer, from its front panel or Brother's Printer Setting Tool, overrides the job's commands. The reference does not say.
+  - BROTHERQL-56 tested the 0x0C paging on a QL-810W with every label cut, and saw no difference from the old form.
+- Guard escalations fixed upstream and closed since 2.0.3: BROTHERQL-36, -49, -51.
+
 ## 2.0.3 — 2026-11-07
 
 Four print-path bugs fixed, found by reading the library in full and proven against the raster bytes a printer receives. The release tooling behind this repo was also rebuilt; none of that ships in the package.
