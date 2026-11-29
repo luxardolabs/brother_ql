@@ -207,6 +207,6 @@
     "INERT": 7
   },
   "mypy": "separate: `luxlint --mypy` ([mypy].baseline ratchet)",
-  "commit": "98354f92251dc431daf76c2d78d9934d3049eae5",
-  "generated_at": "2026-11-29T00:27:13Z"
+  "commit": "e05096d83ceef3771d1bbf44eaa43f0a9e947eca",
+  "generated_at": "2026-11-29T00:31:27Z"
 }
