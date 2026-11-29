@@ -126,13 +126,22 @@ def _spec_from_json(
     field. Without a `base` the entry is new and must carry the fields that have
     no sensible default.
     """
+    if not isinstance(raw, dict):
+        raise ValueError("a label entry must be an object")
+    # A misspelt key ("feed_margni") would be skipped and the override never applied.
+    unknown = sorted(set(raw) - _LABEL_KEYS)
+    if unknown:
+        raise ValueError(f"unknown key(s) {unknown}; use {sorted(_LABEL_KEYS)}")
+
     fields: dict[str, Any] = {}
     if "name" in raw:
         fields["name"] = str(raw["name"])
     if "width_mm" in raw:
-        fields["width_mm"] = float(raw["width_mm"])
+        fields["width_mm"] = _millimetres(raw["width_mm"], "width_mm")
     if "height_mm" in raw:
-        fields["height_mm"] = float(raw["height_mm"]) if raw["height_mm"] else None
+        fields["height_mm"] = (
+            _millimetres(raw["height_mm"], "height_mm") if raw["height_mm"] else None
+        )
     if "kind" in raw:
         # An unknown kind ("Endless") is refused: read as die-cut, it fails much later
         # with a TypeError on the missing printable height.
@@ -141,22 +150,11 @@ def _spec_from_json(
                 f"unknown kind {raw['kind']!r}; use one of {sorted(_KIND_BY_NAME)}"
             )
         fields["kind"] = _KIND_BY_NAME[raw["kind"]]
-    if "printable_width" in raw:
-        fields["printable_width"] = int(raw["printable_width"])
-    if "printable_height" in raw:
-        fields["printable_height"] = (
-            int(raw["printable_height"]) if raw["printable_height"] else None
-        )
-    if "total_width" in raw:
-        fields["total_width"] = int(raw["total_width"])
-    if "total_height" in raw:
-        fields["total_height"] = (
-            int(raw["total_height"]) if raw["total_height"] else None
-        )
-    if "right_margin_dots" in raw:
-        fields["right_margin_dots"] = int(raw["right_margin_dots"])
-    if "feed_margin" in raw:
-        fields["feed_margin"] = int(raw["feed_margin"])
+    for key in _DOT_KEYS:
+        if key in raw:
+            value = raw[key]
+            nullable = key in _NULLABLE_DOT_KEYS
+            fields[key] = None if nullable and not value else _dots(value, key)
     if "restricted_to_models" in raw:
         restricted = raw["restricted_to_models"]
         if restricted is not None and (
@@ -187,22 +185,68 @@ def _spec_from_json(
     )
 
 
+_DOT_KEYS = (
+    "printable_width",
+    "printable_height",
+    "total_width",
+    "total_height",
+    "right_margin_dots",
+    "feed_margin",
+)
+_NULLABLE_DOT_KEYS = ("printable_height", "total_height")
+_LABEL_KEYS = frozenset(
+    {"name", "comment", "width_mm", "height_mm", "kind", "restricted_to_models"}
+    | set(_DOT_KEYS)
+)
+
+# The raster commands carry dot counts in two bytes (the feed margin is ESC i d n1 n2).
+_MAX_DOTS = 0xFFFF
+
+
+def _dots(value: object, key: str) -> int:
+    """A count of dots: a whole number from 0 to 65535, never a bool or a string."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{key} must be a whole number of dots, not {value!r}")
+    if not 0 <= value <= _MAX_DOTS:
+        raise ValueError(f"{key} must be 0 to {_MAX_DOTS} dots, not {value}")
+    return value
+
+
+def _millimetres(value: object, key: str) -> float:
+    """A positive length in millimetres."""
+    if isinstance(value, bool) or not isinstance(value, int | float) or value <= 0:
+        raise ValueError(
+            f"{key} must be a positive number of millimetres, not {value!r}"
+        )
+    return float(value)
+
+
 def _merge_file(path: Path, into: dict[str, LabelSpec]) -> None:
-    """Merge one JSON file of label definitions into `into`, keyed by identifier."""
+    """Merge one JSON file of label definitions into `into`, keyed by identifier.
+
+    The file is applied whole or not at all: a refused entry leaves `into` as it was.
+    """
     try:
         with open(path) as f:
             data = json.load(f)
     except json.JSONDecodeError as exc:
         raise ValueError(f"{path} is not valid JSON") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"{path} must hold an object of label definitions")
 
+    merged = dict(into)
     for label_id, raw in data.items():
         try:
-            into[label_id] = _spec_from_json(label_id, raw, into.get(label_id))
+            merged[label_id] = _spec_from_json(label_id, raw, merged.get(label_id))
         except (AttributeError, KeyError, TypeError, ValueError) as exc:
             # Naming the file and the entry is the whole value here: the caller has
             # to know WHICH definition to fix, and a skipped entry would resurface
             # later as a misleading "Unknown label identifier".
-            raise ValueError(f"Malformed label entry {label_id!r} in {path}") from exc
+            raise ValueError(
+                f"Malformed label entry {label_id!r} in {path}: {exc}"
+            ) from exc
+    into.clear()
+    into.update(merged)
 
     logger.debug("Loaded %d label definition(s) from %s", len(data), path)
 

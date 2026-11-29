@@ -1,6 +1,6 @@
 # Configuration
 
-*Last grounded: 2026-09-26 — brother_ql 2.0.0.*
+*Last grounded: 2026-11-29 — brother_ql 2.1.0.*
 
 Every printer and label specification is JSON, so you can add a label or fix positioning without changing code — or forking.
 
@@ -48,7 +48,13 @@ The `brother-ql` command adds a fourth way, for people rather than programs: it 
 
 - **Merging is by identifier.** An entry overrides only the fields it names; everything else on that label or model comes from the bundled definition, and definitions you never mention stay available.
 - **Later wins.** Bundled, then each env-named file left to right, then explicit `load_*_from` / `register_*` calls.
-- **Mistakes are loud.** A malformed entry raises an error naming the file and the identifier; a path that does not exist is an error, not a silent skip. Neither is swallowed, because a skipped definition resurfaces much later as a confusing "Unknown label identifier".
+- **Mistakes are loud.** A malformed entry raises an error naming the file, the identifier and what is wrong; a path that does not exist is an error, not a silent skip. Neither is swallowed, because a skipped definition resurfaces much later as a confusing "Unknown label identifier". Malformed means any of these:
+  - a key the definition does not have (a misspelt `feed_margni` would otherwise never apply; `comment` is allowed);
+  - a dot count that is not a whole number from 0 to 65535;
+  - a size in millimetres that is not a positive number;
+  - a capability flag that is not JSON `true` or `false` (the string `"false"` is refused, not read as true);
+  - a top level that is not an object.
+- **A file applies whole or not at all.** When any entry is refused, none of the file's entries are applied, so a service that logs the error and carries on prints with the definitions it had.
 - `all_labels()` / `all_models()` return the current sets; `reset_labels()` / `reset_models()` discard runtime additions (useful in tests).
 
 ## Adding a custom label

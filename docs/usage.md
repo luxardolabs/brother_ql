@@ -1,12 +1,12 @@
 # Usage
 
-*Last grounded: 2026-11-28 — brother_ql 2.1.0.*
+*Last grounded: 2026-11-29 — brother_ql 2.1.0.*
 
 The library turns PIL images into Brother QL raster instructions. It never talks to a printer: `convert()` returns bytes and you send them (see [Sending to a printer](#sending-to-a-printer)).
 
 ## Creating images
 
-The library accepts PIL/Pillow images. Create them any way you like:
+The library accepts PIL/Pillow images, or a file path. A path is opened only as PNG, JPEG, GIF, BMP, TIFF, WebP or PPM (`brother_ql.image_processing.IMAGE_FORMATS`). Pillow identifies a file by its content, not its name, so an upload holding PostScript is refused rather than rendered through Ghostscript. An image you opened yourself and have not loaded yet is held to the same list. Create images any way you like:
 
 ```python
 from PIL import Image, ImageDraw
@@ -67,7 +67,8 @@ instructions = convert(
     # Image processing
     dither=True,        # Floyd-Steinberg dithering for photos (default: False)
     threshold=70,       # B/W threshold percentage (default: 70)
-    rotate='auto',      # Rotation: 'auto', 0, 90, 180, 270 (default: 'auto')
+    rotate='auto',      # Rotation: 'auto', 0, 90, 180, 270, or the same as text
+                        # ('90'); anything else is a ValueError (default: 'auto')
 
     # Advanced
     compress=False,     # Compress data if supported (default: False)
@@ -77,7 +78,7 @@ instructions = convert(
     hq=True,            # High quality mode (default: True)
 
     # Positioning
-    offset_x=0,         # Horizontal offset in pixels (default: 0)
+    offset_x=0,         # Horizontal offset, a whole number of pixels (default: 0)
 )
 ```
 

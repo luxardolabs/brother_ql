@@ -67,10 +67,19 @@ def load_image(image: Image.Image | str | Path) -> Image.Image:
         # Its size is known before its pixels are read, so a lazily opened upload is
         # refused before it is decoded, as a path is.
         _check_pixels(image)
+        # A lazily opened file still holds its undecoded tiles; decoding one in a
+        # format outside IMAGE_FORMATS (EPS runs Ghostscript) is refused here too.
+        if getattr(image, "tile", None) and image.format not in IMAGE_FORMATS:
+            raise ValueError(
+                f"Image format {image.format} is not one of {', '.join(IMAGE_FORMATS)}"
+            )
         return image
 
     try:
-        with Image.open(image) as opened:
+        # Pillow identifies a file by its content, not its name, so an upload saved as
+        # .png may be PostScript, which Pillow decodes by running Ghostscript. Only
+        # raster formats a label is drawn in are opened.
+        with Image.open(image, formats=IMAGE_FORMATS) as opened:
             _check_pixels(opened)
             # Image.open() is lazy and holds the file open until someone closes the
             # image, which convert() never does. load() decodes the pixels, so the
@@ -91,12 +100,20 @@ def load_image(image: Image.Image | str | Path) -> Image.Image:
         ) from e
 
 
+#: The file formats load_image opens: raster formats, each decoded by Pillow itself.
+IMAGE_FORMATS = ("PNG", "JPEG", "GIF", "BMP", "TIFF", "WEBP", "PPM")
+
+
 def _check_pixels(im: Image.Image) -> None:
-    """Refuse an image over Pillow's MAX_IMAGE_PIXELS, before its pixels are read.
+    """Refuse an empty image, or one over Pillow's MAX_IMAGE_PIXELS, before its pixels
+    are read.
 
     Pillow itself only WARNS between MAX_IMAGE_PIXELS and twice that, then decodes; an
-    image that large is never a label.
+    image that large is never a label. An image with no width or height has nothing to
+    scale to the label.
     """
+    if im.size[0] <= 0 or im.size[1] <= 0:
+        raise ValueError(f"Image is empty: {im.size[0]}x{im.size[1]} pixels")
     limit = Image.MAX_IMAGE_PIXELS
     if limit and im.size[0] * im.size[1] > limit:
         raise ValueError(
@@ -130,8 +147,12 @@ def prepare_image_mode(im: Image.Image, red: bool = False) -> Image.Image:
     if "transparency" in im.info and im.mode in ("1", "P", "L", "RGB"):
         im = im.convert("RGBA")
 
+    # Pillow converts premultiplied "La" only to "LA".
+    if im.mode == "La":
+        im = im.convert("LA")
+
     # Handle transparency
-    if im.mode in ("LA", "La", "PA", "RGBA", "RGBa"):
+    if im.mode in ("LA", "PA", "RGBA", "RGBa"):
         # Place on white background
         im = im.convert("RGBA")
         bg = Image.new("RGB", im.size, (255, 255, 255))

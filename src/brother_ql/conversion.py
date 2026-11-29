@@ -181,13 +181,28 @@ def _parse_options(kwargs: dict[str, Any]) -> dict[str, Any]:
     threshold_pct = 100.0 - threshold
     options["threshold"] = min(255, max(0, int(threshold_pct / 100.0 * 255)))
 
-    # Validate rotate
-    if options["rotate"] != "auto":
-        options["rotate"] = int(options["rotate"])
-        if options["rotate"] not in (0, 90, 180, 270):
-            raise ValueError(f"Invalid rotation: {options['rotate']}")
+    rotate = options["rotate"]
+    # Degrees given as text ("90", the CLI's and a form's spelling) are read as a number.
+    if isinstance(rotate, str) and rotate.lstrip("-").isdigit():
+        rotate = int(rotate)
+    if rotate != "auto":
+        if not _is_whole_number(rotate) or rotate not in (0, 90, 180, 270):
+            raise ValueError(
+                f"Invalid rotation: {rotate!r}; use 'auto', 0, 90, 180 or 270"
+            )
+        options["rotate"] = int(rotate)
+
+    if not _is_whole_number(options["offset_x"]):
+        raise ValueError(
+            f"Invalid offset_x: {options['offset_x']!r}; use a whole number of dots"
+        )
 
     return options
+
+
+def _is_whole_number(value: object) -> bool:
+    """An int, not a bool (which Python counts as one) and not a numeric string."""
+    return isinstance(value, int) and not isinstance(value, bool)
 
 
 CUT_MODES = ("each", "end", "none")
@@ -237,6 +252,9 @@ def _validate_compatibility(
 
 # 16-bit grayscale has no LANCZOS filter in Pillow; BOX averages it when shrinking.
 _BOX_ONLY_MODES = ("I;16", "I;16L", "I;16B", "I;16N")
+
+# Modes whose values are palette indices or single bits, never blended.
+_INDEXED_MODES = ("1", "P", "PA")
 
 
 def _bound_source(
@@ -292,10 +310,14 @@ def _bound_source(
     if not shrink:
         return im
     size = (along, across) if turned else (across, along)
+    # A palette is indices, not brightness, and a colour key (tRNS) matches exact
+    # values: blending either makes ink where the image has none. Those keep their
+    # pixels as they are.
+    if im.mode in _INDEXED_MODES or "transparency" in im.info:
+        return im.resize(size, Image.Resampling.NEAREST)
     if im.mode in _BOX_ONLY_MODES:
         return im.resize(size, Image.Resampling.BOX)
-    # resize() falls back to NEAREST for "1" and "P", which keeps a palette image's
-    # transparent index intact; RGBA and LA are resampled premultiplied.
+    # RGBA and LA are resampled premultiplied.
     return im.resize(size, Image.Resampling.LANCZOS, reducing_gap=2.0)
 
 

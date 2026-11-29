@@ -98,6 +98,13 @@ def _spec_from_json(
     Only the keys present in `raw` are applied, so a positioning-only override
     keeps the bundled model's dimensions and capabilities.
     """
+    if not isinstance(raw, dict):
+        raise ValueError("a model entry must be an object")
+    # A misspelt key would be skipped and the override never applied.
+    unknown = sorted(set(raw) - _MODEL_KEYS)
+    if unknown:
+        raise ValueError(f"unknown key(s) {unknown}; use {sorted(_MODEL_KEYS)}")
+
     fields: dict[str, Any] = {}
     # get_model looks a model up by its canonical name (upper case, `-`), so the entry
     # is stored under that name; a `name` naming another model is refused, since the
@@ -106,15 +113,30 @@ def _spec_from_json(
         raise ValueError(f"name {raw['name']!r} does not match its key")
     fields["name"] = model_id
     if "min_max_length_dots" in raw:
-        low, high = raw["min_max_length_dots"]
-        fields["min_max_length_dots"] = (int(low), int(high))
+        lengths = raw["min_max_length_dots"]
+        if not isinstance(lengths, list) or len(lengths) != 2:
+            raise ValueError("min_max_length_dots must be [shortest, longest]")
+        low = _count(lengths[0], "min_max_length_dots")
+        high = _count(lengths[1], "min_max_length_dots")
+        if not 0 < low <= high:
+            raise ValueError(
+                f"min_max_length_dots {lengths} must be 0 < shortest <= longest"
+            )
+        fields["min_max_length_dots"] = (low, high)
     if "bytes_per_row" in raw:
-        fields["bytes_per_row"] = int(raw["bytes_per_row"])
+        fields["bytes_per_row"] = _count(raw["bytes_per_row"], "bytes_per_row")
+        if fields["bytes_per_row"] == 0:
+            raise ValueError("bytes_per_row must be positive")
     if "additional_offset_r" in raw:
-        fields["additional_offset_r"] = int(raw["additional_offset_r"])
+        fields["additional_offset_r"] = _count(
+            raw["additional_offset_r"], "additional_offset_r"
+        )
     for flag in _FLAG_FIELDS:
         if flag in raw:
-            fields[flag] = bool(raw[flag])
+            # bool("false") is True: a flag is a JSON true or false, nothing else.
+            if not isinstance(raw[flag], bool):
+                raise ValueError(f"{flag} must be true or false, not {raw[flag]!r}")
+            fields[flag] = raw[flag]
     if "positioning" in raw:
         fields["positioning"] = _positioning_from_json(raw["positioning"])
 
@@ -162,23 +184,58 @@ def _positioning_from_json(raw: object) -> dict[str, dict[str, int]]:
     return result
 
 
+_MODEL_KEYS = frozenset(
+    {
+        "name",
+        "comment",
+        "min_max_length_dots",
+        "bytes_per_row",
+        "additional_offset_r",
+        "positioning",
+    }
+    | set(_FLAG_FIELDS)
+)
+
+# The raster commands carry dot counts in at most two bytes.
+_MAX_COUNT = 0xFFFF
+
+
+def _count(value: object, key: str) -> int:
+    """A whole number from 0 to 65535, never a bool or a string."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{key} must be a whole number, not {value!r}")
+    if not 0 <= value <= _MAX_COUNT:
+        raise ValueError(f"{key} must be 0 to {_MAX_COUNT}, not {value}")
+    return value
+
+
 def _merge_file(path: Path, into: dict[str, PrinterModel]) -> None:
-    """Merge one JSON file of model definitions into `into`, keyed by identifier."""
+    """Merge one JSON file of model definitions into `into`, keyed by identifier.
+
+    The file is applied whole or not at all: a refused entry leaves `into` as it was.
+    """
     try:
         with open(path) as f:
             data = json.load(f)
     except json.JSONDecodeError as exc:
         raise ValueError(f"{path} is not valid JSON") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"{path} must hold an object of model definitions")
 
+    merged = dict(into)
     for key, raw in data.items():
         model_id = canonical_model_name(key)
         try:
-            into[model_id] = _spec_from_json(model_id, raw, into.get(model_id))
+            merged[model_id] = _spec_from_json(model_id, raw, merged.get(model_id))
         except (AttributeError, KeyError, TypeError, ValueError) as exc:
             # Naming the file and the entry is the whole value here: the caller has
             # to know WHICH definition to fix, and a skipped entry would resurface
             # later as a misleading "Unknown printer model".
-            raise ValueError(f"Malformed model entry {model_id!r} in {path}") from exc
+            raise ValueError(
+                f"Malformed model entry {model_id!r} in {path}: {exc}"
+            ) from exc
+    into.clear()
+    into.update(merged)
 
     logger.debug("Loaded %d model definition(s) from %s", len(data), path)
 
