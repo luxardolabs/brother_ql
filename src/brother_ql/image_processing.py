@@ -8,15 +8,12 @@ Licensed under GPL-3.0-or-later
 """
 
 import logging
-import warnings
 from collections.abc import Callable
 from pathlib import Path
 
 from PIL import Image, ImageChops, ImageOps
 
 logger = logging.getLogger(__name__)
-
-_EXIF_ORIENTATION = 0x0112
 
 
 def filtered_hsv(
@@ -65,29 +62,47 @@ def load_image(image: Image.Image | str | Path) -> Image.Image:
         ValueError: If image cannot be loaded
     """
     if isinstance(image, Image.Image):
-        # The EXIF orientation says how the image is meant to be seen; a phone photo
-        # stored sideways or upside down prints as displayed, not as stored. Without
-        # one the caller's own image is passed through untouched.
-        if image.getexif().get(_EXIF_ORIENTATION, 1) != 1:
-            return ImageOps.exif_transpose(image)
+        # The caller's own image is used as given: an EXIF orientation on it may
+        # already have been applied by the caller (`im.rotate(180)` keeps the tag).
+        # Its size is known before its pixels are read, so a lazily opened upload is
+        # refused before it is decoded, as a path is.
+        _check_pixels(image)
         return image
 
     try:
-        # Pillow only WARNS between MAX_IMAGE_PIXELS and twice that, then decodes; an
-        # image that large is never a label, so the warning is refused like the error.
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", Image.DecompressionBombWarning)
+        with Image.open(image) as opened:
+            _check_pixels(opened)
             # Image.open() is lazy and holds the file open until someone closes the
-            # image, which convert() never does. exif_transpose() decodes the pixels
-            # into a new image, so the file closes here.
-            with Image.open(image) as opened:
-                return ImageOps.exif_transpose(opened)
+            # image, which convert() never does. load() decodes the pixels, so the
+            # file closes here.
+            opened.load()
+            # The EXIF orientation says how the image is meant to be seen: a phone
+            # photo stored sideways or upside down prints as displayed. In place, so
+            # a large photo is not held twice.
+            ImageOps.exif_transpose(opened, in_place=True)
+            return opened
     except (Image.DecompressionBombError, Image.DecompressionBombWarning) as e:
         raise ValueError(f"Image too large to be a label: {e}") from e
+    except ValueError:
+        raise
     except Exception as e:
         raise ValueError(
             f"Cannot load image. Expected PIL Image, filename, or Path object. Got: {type(image)}"
         ) from e
+
+
+def _check_pixels(im: Image.Image) -> None:
+    """Refuse an image over Pillow's MAX_IMAGE_PIXELS, before its pixels are read.
+
+    Pillow itself only WARNS between MAX_IMAGE_PIXELS and twice that, then decodes; an
+    image that large is never a label.
+    """
+    limit = Image.MAX_IMAGE_PIXELS
+    if limit and im.size[0] * im.size[1] > limit:
+        raise ValueError(
+            f"Image too large to be a label: {im.size[0]}x{im.size[1]} pixels "
+            f"is over {limit}"
+        )
 
 
 def prepare_image_mode(im: Image.Image, red: bool = False) -> Image.Image:
@@ -104,8 +119,12 @@ def prepare_image_mode(im: Image.Image, red: bool = False) -> Image.Image:
     """
     # 16- and 32-bit integer grayscale (a scanner's 16-bit PNG) runs 0-65535; a plain
     # convert("L") clips it at 255, so all but the darkest ink turns white.
-    if im.mode in _WIDE_INT_MODES:
+    # Mode "I" is also what ImageMath and L.convert("I") make, holding 0-255: it is
+    # scaled only when its values show it is wider than 8 bits.
+    if im.mode in _WIDE_INT_MODES or (im.mode == "I" and im.getextrema()[1] > 255):
         im = im.convert("I").point(lambda v: v * (1 / 257)).convert("L")
+    elif im.mode == "I":
+        im = im.convert("L")
     elif im.mode == "F":
         im = im.convert("L")
 
@@ -134,7 +153,7 @@ def prepare_image_mode(im: Image.Image, red: bool = False) -> Image.Image:
     return im
 
 
-_WIDE_INT_MODES = ("I", "I;16", "I;16L", "I;16B", "I;16N")
+_WIDE_INT_MODES = ("I;16", "I;16L", "I;16B", "I;16N")
 
 
 def rotate_image(

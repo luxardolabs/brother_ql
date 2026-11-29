@@ -41,6 +41,7 @@ class PrinterModel(Enum):
     PT_2430PC = "PT-2430PC"
     PT_P700 = "PT-P700"
     PT_P750W = "PT-P750W"
+    PT_P900W = "PT-P900W"
 
     @classmethod
     def from_string(cls, value: str) -> PrinterModel:

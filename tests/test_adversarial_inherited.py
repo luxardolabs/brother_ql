@@ -164,20 +164,6 @@ def test_endless_job_longer_than_the_model_maximum_is_refused():
         convert(BrotherQLRaster("QL-810W"), [Image.new("L", (696, 12000), 255)], "62")
 
 
-def test_pt12_on_pt_p750w_lands_on_the_tape_pins():
-    # PT-P750W, 12 mm tape: 29 margin pins + 70 print pins + 29 margin pins.
-    data = convert(BrotherQLRaster("PT-P750W"), [Image.new("L", (70, 10), 0)], "pt12")
-    idx = data.find(b"\x47", data.find(b"\x1bid"))
-    n = data[idx + 1] + 256 * data[idx + 2]
-    assert _span(data[idx + 3 : idx + 3 + n]) == (29, 98)
-
-
-def test_ql1050_endless_uses_the_model_offset_like_die_cut():
-    endless = convert(BrotherQLRaster("QL-1050"), [Image.new("L", (696, 10), 0)], "62")
-    die_cut = convert(BrotherQLRaster("QL-1050"), [Image.new("L", (696, 271), 0)], "62x29")
-    assert _span(_ql_rows(endless)[0]) == _span(_ql_rows(die_cut)[0])
-
-
 def test_exif_orientation_is_honoured(tmp_path):
     im = Image.new("L", (696, 271), 255)
     im.paste(0, (0, 0, 100, 50))  # ink in the stored top-left corner

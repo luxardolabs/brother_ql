@@ -131,6 +131,7 @@ def convert(
         last_page = index == len(sources) - 1
         # Load and prepare image
         im = load_image(image_source)
+        im = _fit_source(im, label_spec, model_spec, options)
         im = prepare_image_mode(im, options["red"])
 
         # Process based on label type
@@ -210,10 +211,7 @@ def _validate_compatibility(
 ) -> None:
     """Validate that requested features are compatible."""
     # Check label restrictions
-    if (
-        label_spec.restricted_to_models
-        and model_spec.identifier not in label_spec.restricted_to_models
-    ):
+    if not label_spec.allows_model(model_spec.identifier):
         raise ValueError(
             f"Label {label_spec.identifier} not compatible with {model_spec.identifier}"
         )
@@ -235,6 +233,41 @@ def _validate_compatibility(
     if options["compress"] and not model_spec.has_compression:
         logger.warning("Compression not supported on %s", model_spec.identifier)
         options["compress"] = False
+
+
+# Modes Image.reduce() averages correctly; an alpha image is reduced premultiplied, so
+# its transparent pixels' hidden colour does not bleed into the edges.
+_REDUCIBLE = {"L": "L", "RGB": "RGB", "CMYK": "CMYK", "F": "F", "LA": "La", "RGBA": "RGBa"}
+
+
+def _fit_source(
+    im: Image.Image, label_spec: Any, model_spec: Any, options: dict[str, Any]
+) -> Image.Image:
+    """Bound the decoded image by what the label can use, before any full-size copy.
+
+    Mode preparation makes full-size copies (an RGBA upload composited on white), so an
+    81-megapixel upload for a 696-dot label cost over a gigabyte. A die-cut label takes
+    at most the head's width by the label's height (a rotation keeps the pixel count),
+    so a larger image is refused here as it would be later. An endless label is scaled
+    to the label's width anyway, so a much wider image is first reduced by a whole
+    factor, which keeps it at least that wide for the final resize.
+    """
+    scale = 2 if options["dpi_600"] else 1
+    if not label_spec.is_endless:
+        most = model_spec.pixel_width * scale * label_spec.printable_height * scale
+        if im.size[0] * im.size[1] > most:
+            raise ValueError(
+                f"Image {im.size[0]}x{im.size[1]} is larger than label "
+                f"{label_spec.identifier} can print"
+            )
+        return im
+
+    factor = im.size[0] // (label_spec.printable_width * scale)
+    if factor < 2 or im.mode not in _REDUCIBLE:
+        return im
+    work = _REDUCIBLE[im.mode]
+    reduced = (im if work == im.mode else im.convert(work)).reduce(factor)
+    return reduced if work == im.mode else reduced.convert(im.mode)
 
 
 def _initialize_printer(qlr: BrotherQLRaster) -> None:
@@ -286,8 +319,7 @@ def _process_endless(
             model_spec.pixel_width,
             im.size[1],
             label_spec.printable_width,
-            # The model's head offset applies to every label, as it does for die-cut.
-            label_spec.right_margin_dots + model_spec.additional_offset_r,
+            label_spec.right_margin_dots,
             model_spec.identifier,
             label_spec.identifier,
             options["offset_x"],

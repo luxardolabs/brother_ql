@@ -28,6 +28,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+from brother_ql.models import canonical_model_name
+
 logger = logging.getLogger(__name__)
 
 #: Environment variable naming extra label JSON files, merged over the bundled set.
@@ -80,6 +82,13 @@ class LabelSpec:
         """Get tape size in mm."""
         return (self.width_mm, self.height_mm)
 
+    def allows_model(self, model_name: str) -> bool:
+        """Whether this label prints on `model_name`, in any case or with `_`."""
+        if not self.restricted_to_models:
+            return True
+        wanted = canonical_model_name(model_name)
+        return any(canonical_model_name(m) == wanted for m in self.restricted_to_models)
+
     @property
     def is_endless(self) -> bool:
         """Check if this is an endless label."""
@@ -130,7 +139,15 @@ def _spec_from_json(
     if "feed_margin" in raw:
         fields["feed_margin"] = int(raw["feed_margin"])
     if "restricted_to_models" in raw:
-        fields["restricted_to_models"] = raw["restricted_to_models"]
+        restricted = raw["restricted_to_models"]
+        if restricted is not None and (
+            not isinstance(restricted, list)
+            or not all(isinstance(m, str) for m in restricted)
+        ):
+            raise ValueError("restricted_to_models must be a list of model names")
+        fields["restricted_to_models"] = (
+            [canonical_model_name(m) for m in restricted] if restricted else None
+        )
 
     if base is not None:
         return replace(base, **fields)
@@ -220,14 +237,7 @@ def get_label(identifier: str) -> LabelSpec | None:
 
 def get_labels_for_model(model_name: str) -> list[LabelSpec]:
     """Get all labels compatible with a specific model."""
-    labels = []
-    for label in _registry().values():
-        if label.restricted_to_models:
-            if model_name in label.restricted_to_models:
-                labels.append(label)
-        else:
-            labels.append(label)
-    return labels
+    return [label for label in _registry().values() if label.allows_model(model_name)]
 
 
 def get_die_cut_labels() -> list[LabelSpec]:
