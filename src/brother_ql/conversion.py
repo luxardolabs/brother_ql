@@ -38,6 +38,7 @@ from brother_ql.constants import DEFAULT_THRESHOLD_PERCENT
 from brother_ql.enums import MediaType
 from brother_ql.exceptions import BrotherQLUnsupportedCmd
 from brother_ql.image_processing import (
+    is_wide_int,
     load_image,
     prepare_image_mode,
     process_monochrome,
@@ -136,8 +137,9 @@ def convert(
         last_page = index == len(sources) - 1
         # Load and prepare image
         # No name holds the loaded image, so the gate can release it once shrunk.
-        im = _bound_source(load_image(image_source), label_spec, model_spec, options)
-        im = prepare_image_mode(im, options["red"])
+        im = _bound_and_prepare(
+            load_image(image_source), label_spec, model_spec, options
+        )
 
         # Process based on label type
         if label_spec.is_endless:
@@ -269,30 +271,24 @@ def _validate_compatibility(
         options["compress"] = False
 
 
-# 16-bit grayscale has no LANCZOS filter in Pillow; BOX averages it when shrinking.
-_BOX_ONLY_MODES = ("I;16", "I;16L", "I;16B", "I;16N")
-
-# Modes whose values are palette indices or single bits, never blended.
-_INDEXED_MODES = ("1", "P", "PA")
-
-
-def _bound_source(
+def _bound_and_prepare(
     im: Image.Image, label_spec: Any, model_spec: Any, options: dict[str, Any]
 ) -> Image.Image:
-    """The one size gate: every image is checked and bounded here, before any copy.
+    """The one size gate: every image is checked and bounded here, then prepared.
 
     Mode preparation makes full-size copies (an RGBA upload composited on white, a
-    palette image expanded to RGBA), so it must only ever see a label-sized image. This
+    palette image expanded to RGBA), so it only ever sees a label-sized image. This
     runs right after loading and reads only the image's size until it has decided:
 
     - a die-cut label takes at most the head's width by the label's height (a rotation
       keeps the pixel count), so a larger image is refused, as it would be later;
     - an endless job's printed length is checked against the model's maximum, in the
       frame the explicit rotation gives, so an over-long upload is refused unread;
-    - an endless image wider than the label (after that rotation) is shrunk to the
-      label's width, in its own mode: it is the size the final resize would give it,
-      and mode preparation's copies are then no larger than the printed label.
-      Narrower images pass through untouched.
+    - an endless image wider than the label (after that rotation) is prepared and
+      shrunk to the label's width a band at a time (`_prepare_in_bands`).
+
+    Every other image is label-sized already and is prepared whole. The result is in
+    mode "1", "L" or "RGB" (prepare_image_mode).
     """
     scale = 2 if options["dpi_600"] else 1
     width, height = im.size
@@ -304,7 +300,7 @@ def _bound_source(
                 f"Image {width}x{height} is larger than label "
                 f"{label_spec.identifier} can print"
             )
-        return im
+        return prepare_image_mode(im, options["red"])
 
     # The explicit rotation is applied later, to the bounded image; here the image is
     # measured as it will print.
@@ -314,9 +310,6 @@ def _bound_source(
     target = label_spec.printable_width * scale
     # The rows the resize to the label's width makes (resize_image's own arithmetic).
     rows = along if across == target else max(1, int(along * (target / across)))
-    shrink = across > target
-    if shrink:
-        along, across = rows, target
     max_rows = model_spec.min_max_length_dots[1] * scale
     if rows > max_rows:
         raise ValueError(
@@ -324,64 +317,50 @@ def _bound_source(
             f"{max_rows} on endless tape"
         )
 
-    if not shrink:
-        return im
-    size = (along, across) if turned else (across, along)
-    # A palette is indices, not brightness, and a colour key (tRNS) matches exact
-    # values: blending either makes ink where the image has none. Those keep their
-    # pixels as they are.
-    if im.mode in _INDEXED_MODES or "transparency" in im.info:
-        return im.resize(size, Image.Resampling.NEAREST)
-    if im.mode in _BOX_ONLY_MODES:
-        return im.resize(size, Image.Resampling.BOX)
-    if im.mode in _ALPHA_MODES:
-        held = [im]
-        del im
-        return _shrink_alpha_in_bands(held, size)
-    return im.resize(size, Image.Resampling.LANCZOS, reducing_gap=2.0)
+    if across <= target:
+        return prepare_image_mode(im, options["red"])
+    size = (rows, target) if turned else (target, rows)
+    held = [im]
+    del im
+    return _prepare_in_bands(held, size, options["red"])
 
 
-# Pillow resamples these premultiplied, by first copying the whole image.
-_ALPHA_MODES = ("LA", "RGBA")
-_PREMULTIPLIED = {"LA": "La", "RGBA": "RGBa"}
-
-# Rows (or columns) resampled at a time: a band's premultiplied copy is all that is
-# copied at once.
+# Rows prepared and resampled at a time: a band's copies are all that is copied at once.
 _BAND = 512
 
 
-def _shrink_alpha_in_bands(
-    held: list[Image.Image], size: tuple[int, int]
+def _prepare_in_bands(
+    held: list[Image.Image], size: tuple[int, int], red: bool
 ) -> Image.Image:
-    """Shrink an RGBA or LA image to `size` with LANCZOS, a band at a time.
+    """Prepare an image and shrink it to `size` with LANCZOS, a band of rows at a time.
 
-    This is Pillow's own resample of an alpha image, done in bands: premultiply once,
-    resample the width, then the height, then divide the alpha back out. A width-only
-    pass mixes pixels within a row and a height-only one within a column, so each pass
-    is exact band by band. The image is taken out of `held` and released after the
-    first pass: the caller passes the only reference, so the source and the second
-    pass's copies are never in memory together.
+    Each band is prepared first (prepare_image_mode: composited on white, palette and
+    colour keys resolved, 16-bit scaled), so every mode is averaged as the brightness
+    it prints as, and thin lines are kept. The width is resampled band by band (a
+    width-only resample mixes pixels within a row only, so it is exact per band), then
+    the height in one pass over the label-wide result. The image is taken out of `held`
+    and released after the first pass: the caller passes the only reference, so the
+    source and the second pass's copies are never in memory together.
     """
     im = held.pop()
-    mode = im.mode
-    premultiplied = _PREMULTIPLIED[mode]
     width, height = size
     lanczos = Image.Resampling.LANCZOS
+    # Whether 16-bit values are scaled is the whole image's answer, not each band's.
+    wide_int = is_wide_int(im)
 
-    narrow = Image.new(premultiplied, (width, im.height))
+    # Every band prepares to the same mode; a 1-bit one would be resampled NEAREST, so
+    # it is averaged as grayscale.
+    mode = prepare_image_mode(im.crop((0, 0, im.width, 1)), red, wide_int).mode
+    mode = "L" if mode == "1" else mode
+
+    narrow = Image.new(mode, (width, im.height))
     for top in range(0, im.height, _BAND):
         band = im.crop((0, top, im.width, min(top + _BAND, im.height)))
-        narrow.paste(
-            band.convert(premultiplied).resize((width, band.height), lanczos), (0, top)
-        )
+        band = prepare_image_mode(band, red, wide_int).convert(mode)
+        narrow.paste(band.resize((width, band.height), lanczos), (0, top))
     del im, band
 
-    out = Image.new(premultiplied, (width, height))
-    for left in range(0, width, _BAND):
-        band = narrow.crop((left, 0, min(left + _BAND, width), narrow.height))
-        out.paste(band.resize((band.width, height), lanczos), (left, 0))
-    del narrow, band
-    return out.convert(mode)
+    return narrow.resize((width, height), lanczos)
 
 
 def _initialize_printer(qlr: BrotherQLRaster) -> None:
@@ -407,7 +386,7 @@ def _process_endless(
     if options["rotate"] != "auto" and options["rotate"] != 0:
         im = im.rotate(float(options["rotate"]), expand=True)
 
-    # The printed length was checked by _bound_source, before any copy.
+    # The printed length was checked by _bound_and_prepare, before any copy.
 
     # Resize to label width. At 600 DPI resize_image scales to twice the width and
     # halves it across, so the rows keep twice the density along the tape.

@@ -73,13 +73,18 @@ def load_image(image: Image.Image | str | Path) -> Image.Image:
             raise ValueError(
                 f"Image format {image.format} is not one of {', '.join(IMAGE_FORMATS)}"
             )
+        # Decoded here, so a truncated or corrupt upload is refused as a path is.
+        try:
+            image.load()
+        except (OSError, SyntaxError) as e:
+            raise ValueError(f"Cannot decode image: {e}") from e
         return image
 
     try:
         # Pillow identifies a file by its content, not its name, so an upload saved as
         # .png may be PostScript, which Pillow decodes by running Ghostscript. Only
         # raster formats a label is drawn in are opened.
-        with Image.open(image, formats=IMAGE_FORMATS) as opened:
+        with Image.open(image, formats=_openers()) as opened:
             _check_pixels(opened)
             # Image.open() is lazy and holds the file open until someone closes the
             # image, which convert() never does. load() decodes the pixels, so the
@@ -106,6 +111,16 @@ def load_image(image: Image.Image | str | Path) -> Image.Image:
 IMAGE_FORMATS = ("PNG", "JPEG", "MPO", "GIF", "BMP", "TIFF", "WEBP", "PPM")
 
 
+def _openers() -> list[str]:
+    """IMAGE_FORMATS as Image.open() names its openers.
+
+    Image.open() refuses a name with no opener of its own: Pillow's JPEG opener reads
+    MPO files and registers no "MPO" opener.
+    """
+    Image.init()
+    return [name for name in IMAGE_FORMATS if name in Image.OPEN]
+
+
 def _check_pixels(im: Image.Image) -> None:
     """Refuse an empty image, or one over Pillow's MAX_IMAGE_PIXELS, before its pixels
     are read.
@@ -124,13 +139,18 @@ def _check_pixels(im: Image.Image) -> None:
         )
 
 
-def prepare_image_mode(im: Image.Image, red: bool = False) -> Image.Image:
+def prepare_image_mode(
+    im: Image.Image, red: bool = False, wide_int: bool | None = None
+) -> Image.Image:
     """
     Prepare image mode for processing.
 
     Args:
         im: Input image
         red: Whether red/black printing is enabled
+        wide_int: Whether a mode "I" image holds values wider than 8 bits; read from
+            the image when not given. A band of a larger image is given the whole
+            image's answer, so every band is scaled alike.
 
     Returns:
         Image in mode "1", "L" or "RGB", so the rest of the pipeline (white canvas
@@ -140,7 +160,9 @@ def prepare_image_mode(im: Image.Image, red: bool = False) -> Image.Image:
     # convert("L") clips it at 255, so all but the darkest ink turns white.
     # Mode "I" is also what ImageMath and L.convert("I") make, holding 0-255: it is
     # scaled only when its values show it is wider than 8 bits.
-    if im.mode in _WIDE_INT_MODES or (im.mode == "I" and _band_max(im) > 255):
+    if wide_int is None:
+        wide_int = is_wide_int(im)
+    if wide_int:
         wide = im.convert("I")
         key = im.info.get("transparency")
         im = wide.point(lambda v: v * (1 / 257)).convert("L")
@@ -184,6 +206,11 @@ def prepare_image_mode(im: Image.Image, red: bool = False) -> Image.Image:
 
 
 _WIDE_INT_MODES = ("I;16", "I;16L", "I;16B", "I;16N")
+
+
+def is_wide_int(im: Image.Image) -> bool:
+    """Whether `im` holds integers wider than 8 bits, scaled by prepare_image_mode."""
+    return im.mode in _WIDE_INT_MODES or (im.mode == "I" and _band_max(im) > 255)
 
 
 def _band_max(im: Image.Image) -> float:

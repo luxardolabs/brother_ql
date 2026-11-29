@@ -1,7 +1,7 @@
-"""Adversarial round 3 against BROTHERQL-63 (f9030a0..3360503).
+"""Memory bounds on large uploads, rotation, colour keys and open files.
 
-Each test asserts the CORRECT behaviour and failed on 3360503; they pass on the
-single size gate (_bound_source) that replaced the per-mode reduce.
+Each test states the behaviour it protects; the controls show the harness reads a
+correct job as correct.
 """
 
 import gc

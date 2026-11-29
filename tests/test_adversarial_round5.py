@@ -348,23 +348,20 @@ def _gradient_rgba(width, height):
     return im
 
 
-def test_banded_shrink_matches_a_whole_image_resample():
-    from brother_ql.conversion import _shrink_alpha_in_bands
+@pytest.mark.parametrize("red", [False, True])
+def test_banded_shrink_matches_preparing_then_resampling_whole(red):
+    from brother_ql.conversion import _prepare_in_bands
+    from brother_ql.image_processing import prepare_image_mode
 
-    im = _gradient_rgba(1500, 1300)  # more than one band each way
+    im = _gradient_rgba(1500, 1300)  # more than one band
     size = (600, 520)
-    banded = _shrink_alpha_in_bands([im.copy()], size)
-    whole = im.resize(size, Image.Resampling.LANCZOS)
-    assert banded.size == size
-    # Compared as printed, on white: the colour of a nearly transparent pixel is
-    # rounding noise that compositing hides.
-    printed = [
-        Image.alpha_composite(Image.new("RGBA", size, "white"), im).convert("RGB")
-        for im in (banded, whole)
-    ]
-    worst = max(high for _, high in ImageChops.difference(*printed).getextrema())
-    # Both round to 8 bits between passes and when composited: a few levels.
-    assert worst <= 3, f"banded differs by up to {worst} levels"
+    banded = _prepare_in_bands([im.copy()], size, red)
+    whole = prepare_image_mode(im, red).resize(size, Image.Resampling.LANCZOS)
+    assert banded.size == size and banded.mode == whole.mode
+    diff = ImageChops.difference(banded, whole).getextrema()
+    worst = max(high for _, high in diff) if banded.mode == "RGB" else diff[1]
+    # Two resample passes round to 8 bits between them where one call does not.
+    assert worst <= 2, f"banded differs by up to {worst} levels"
 
 
 def test_wide_rgba_turned_by_90_prints_like_the_caller_turned_it():
