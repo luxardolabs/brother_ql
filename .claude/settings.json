@@ -164,6 +164,15 @@
             "command": "\"$CLAUDE_PROJECT_DIR/.claude/hooks/no-self-park.py\""
           }
         ]
+      },
+      {
+        "matcher": "Agent",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR/.claude/hooks/adversarial-round-gate.py\""
+          }
+        ]
       }
     ],
     "PostToolUse": [

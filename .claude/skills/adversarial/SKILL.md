@@ -3,7 +3,7 @@ name: adversarial
 description: Attack a change before calling it done — an independent agent that did not write the change tries to make it wrong (security, tenant isolation, data integrity, money, the real stack), reproduces each break as a failing test or a probe, and the author fixes every confirmed break and commits the test. Run it from /wrap-up for any change touching auth, tenancy, data writes or migrations, money, secrets or personal data, deploys, or a guard-red fix.
 ---
 
-<!-- luxarch:adversarial-skill asset v9 - DO NOT edit this marker line; it is how repo.emitted_assets_current knows your copy is current. Re-emit with `luxarch --emit adversarial-skill`. -->
+<!-- luxarch:adversarial-skill asset v10 - DO NOT edit this marker line; it is how repo.emitted_assets_current knows your copy is current. Re-emit with `luxarch --emit adversarial-skill`. -->
 
 # Adversarial pass
 
@@ -11,7 +11,87 @@ Emitted from luxarch (`luxarch --emit adversarial-skill`); re-emit, never hand-e
 
 **Which agent are you?** In a repo that hosts a luxios app (a nested `apps/ios/` with its own `CLAUDE.md`, beside the backend), there are two agents. If this machine has no Docker (`command -v docker` prints nothing), you are that app's agent: read its `CLAUDE.md` first, follow the iOS reading below, and leave the root guard gates (`make check`, the luxarch, luxlint and luxaudit images) to the backend agent. Never look for a Docker binary to install.
 
-**In an iOS repo, or as the iOS agent of a repo that hosts one** (luxios: native, no Docker), luxios installs this file unchanged (`bash $LUXIOS/scripts/install.sh`). Read every `luxarch --doc X` here as the file `$LUXIOS/docs/fleet/X.md`, and every `luxarch --playbook X` as `$LUXIOS/docs/fleet/playbooks/X.md`. The guard there is luxios: its version is `cat $LUXIOS/VERSION`, and its changelog is `$LUXIOS/CHANGELOG.md`.
+**In an iOS repo, or as the iOS agent of a repo that hosts one** (luxios: native, no Docker), luxios installs this file unchanged (`bash $LUXIOS/scripts/install.sh`). Read every `luxarch --doc X` here as the file `$LUXIOS/docs/fleet/X.md`, and every `luxarch --playbook X` as `$LUXIOS/docs/fleet/playbooks/X.md`. The guard there is luxios: its version is `cat $LUXIOS/VERSION`, and its changelog is `$LUXIOS/CHANGELOG.md`. Read this procedure with these substitutions:
+
+- **The attacker** (step 0) also includes whoever holds the device, locked or unlocked, another app on it, the sender of a link or a push, and a jailbroken or offline device.
+- **The prompt** (step 2). When you fill it in, replace the prompt's `Attack in this order:` list, its TARGET block and its WHERE ATTACK SCRIPTS RUN block with the iOS block below. They assume Docker, and as the iOS agent you have none. Keep every other part of the prompt.
+- **The test.** In CONSTRAINTS, the attacker's one test file goes in the throwaway copy's own test target (`<Target>Tests/Adversarial<Topic>Tests.swift`), not in the repo's `tests/`. Where step 3 says "moved into the suite", move it into the app's test target and run it with `swift test --filter` or `xcodebuild test -only-testing:`.
+- **The stack.** A probe of "the dev stack" is a probe of this work's throwaway backend stack, reached at 127.0.0.1. When this machine runs none, the probe is a `URLProtocol` stub fed the backend's recorded responses. A finding that only the live backend can show is INCONCLUSIVE, and the backend agent re-runs it.
+
+```
+IOS ATTACK ORDER (replaces the attack order above). Attack in this order:
+1. secrets and personal data: a token or secret anywhere but the Keychain; a Keychain item whose
+   accessibility is weaker than kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly, or whose access
+   group is wider than the app's own; personal data in UserDefaults, a plist, a log line (Logger or
+   os_log without `privacy: .private`), URLCache or a file under Caches or Documents, the
+   app-switcher snapshot, or the pasteboard; anything account-bound in the offline cache that
+   survives sign-out;
+2. auth and session: two requests that both get 401 and race the token refresh (two refreshes, a
+   stale token sent again, a sign-out loop); sign-out, or an unrecoverable 401, that leaves the
+   Keychain items or the account's cache behind; a biometric prompt whose result is only a Bool, with
+   no Keychain item behind a biometric access control, so skipping the prompt skips the gate; the
+   UI-test login seam outside `#if DEBUG`, any Release configuration that defines DEBUG
+   (SWIFT_ACTIVE_COMPILATION_CONDITIONS, OTHER_SWIFT_FLAGS), and `$LUXIOS/scripts/seam-check.sh`,
+   where luxios ships it, failing on a Release archive; where it does not, the Release binary
+   itself (`nm`, `strings`) holds the seam's symbol or launch argument;
+3. untrusted input: deep links, universal links, custom URL schemes, push payloads and pasteboard
+   contents, each one acting before it is validated, acting signed out, or acting on another
+   account's id;
+4. transport: NSAllowsArbitraryLoads, or an insecure-load exception for a production host, in the
+   shipping Info.plist; certificate pinning, where the app declares it, that does not fail closed;
+5. money: an entitlement granted from anything but a StoreKit 2 verified transaction or the
+   backend's verdict on one; restore that grants what was never bought; a refund or revocation
+   (`Transaction.updates`, `revocationDate`) that leaves the entitlement in place; a jailbroken or
+   offline device that grants it locally (a flag in UserDefaults, an unverified receipt);
+6. the backend contract: the app decoding what the backend actually sends, not what its fixtures
+   say: a null in a non-optional field, a new enum case, a missing or extra field, an empty page,
+   the last page of pagination; the app must degrade, never crash or show another account's data
+   or a raw error body;
+7. background and lifecycle: state restoration that reopens a signed-out session or another
+   account's screen; a background task or refresh that runs signed out or after sign-out; the app
+   killed in the middle of a write;
+8. everything else in the behaviour list.
+
+TARGET (iOS): your requests reach only this work's throwaway backend stack at 127.0.0.1, or a
+URLProtocol stub. The app under test gets that address by launch argument or environment in the
+throwaway copy. Never a production or staging host, and never an ATS exception or a certificate
+bypass added to reach one (NSAllowsLocalNetworking, in the throwaway copy only, is the one allowed).
+
+WHERE ATTACK SCRIPTS RUN (iOS, no Docker): on the operator's own Mac, as the operator, so a
+script's mistake lands in their home directory, keychain and simulators. Every script you run:
+- works on a throwaway copy: `git archive HEAD | tar -x -C <scratch dir>/src`, never the worktree
+  itself (an archive carries no untracked secret); commit the change before the round;
+- starts `set -eu` (a Python script fails on an unset name by itself), so an unset variable stops
+  it before `"$ROOT/bin/gh"` becomes `/bin/gh`;
+- resolves the Swift packages ONCE, before the round, as its one step that reaches the network
+  (named in the report as that step): `xcodebuild -resolvePackageDependencies
+  -clonedSourcePackagesDirPath <scratch dir>/spm` for an Xcode project, `swift package resolve
+  --scratch-path <scratch dir>/resolved` for a package. A fresh derived-data or scratch path
+  otherwise makes SwiftPM clone every package from its host on the first build;
+- writes nothing outside <scratch dir>, and builds only from what that step resolved:
+  `xcodebuild ... -derivedDataPath <scratch dir>/dd -clonedSourcePackagesDirPath <scratch dir>/spm
+  -disableAutomaticPackageResolution`; `cp -R <scratch dir>/resolved <scratch dir>/build`, then
+  `swift test --scratch-path <scratch dir>/build --disable-automatic-resolution`; no `defaults
+  write`, no item in the login keychain, no `sudo`, `brew` or `xcode-select`;
+- finds a stand-in tool (`gh`, `git`, `curl`) in <scratch dir>/bin through a PATH set for that one
+  script (`env PATH=<scratch dir>/bin:/usr/bin:/bin sh <scratch dir>/<script>`), never exported in
+  the session or written to a shell profile;
+- runs the app only on its own scratch simulator: `xcrun simctl create <KEY>-attack <device type>`
+  (the attacked issue's key in its name), booted for the round and removed with
+  `xcrun simctl delete <udid>` when it ends, even when it fails; never the operator's booted
+  simulator or a real device;
+- keeps the network off: after the one resolve step, the script, the build and the app reach no
+  host but 127.0.0.1, and only when the
+  probe targets the throwaway backend stack;
+- reproduces a finding as a failing `swift test --filter <name>` or
+  `xcodebuild test -only-testing:<target>/<class>/<method>` test in the throwaway copy;
+- is a file you wrote with the file tool, run by one plain command per step, naming that script:
+  no `&&` chain, heredoc or pipe into a filter, and its whole output read (a cut tail is a lost
+  result);
+- has no `XCTSkip` and no bare `swiftlint:disable`: a test that cannot run fails;
+- holds a bare red and a bare green control, and the report shows both results.
+A round in which nothing executed is INCONCLUSIVE, with what stopped it, never "no breaks".
+```
 
 ## 0. Who the attacker is
 
@@ -30,6 +110,20 @@ A finding must also be **real**: an input that a real user, repo or environment 
 
 `git diff --stat <base>..HEAD` (the base is where this work started). List each changed **behaviour** in one line: what it now does, for whom, with what input. That list is the attack surface.
 
+**What the guards emit or prescribe is not the change, and is not attacked** (`luxarch --doc FLEET-ADVERSARIAL-TESTING-STANDARD`, "What is attacked"). List it as NOT THE CHANGE, one line per region, with its source:
+
+- every region carrying an emitted-asset marker: a skill, hook, Makefile block, CLAUDE.md block or file that luxarch, luxlint or luxios emitted or installed (a pin bump's re-emitted assets are all of these). List the changed files that carry one:
+
+  ```sh
+  git diff --name-only <base>..HEAD | xargs -r git grep -nE '(luxarch|luxios):[a-z0-9-]+ ([a-z]+ )?v[0-9]+ (-|—) (DO NOT edit|emitted asset)|^# luxlint: REQUIRED' HEAD --
+  ```
+
+  The region is the whole file for a file asset, and the block from its marker through the asset's last line (as `luxarch --emit <name>` prints it) for a block. Its `EDIT THIS` regions, and an asset emitted once as "yours", are this repo's code and stay in the change;
+
+- every snippet copied word for word from a playbook remedy or a rule's fix text (a compose `x-logging` block from a playbook, a role-dispatch `ENTRYPOINT` from a rule's fix text), named with its `--playbook <slug>` or rule id.
+
+What the change does with that text (where it is wired, what values fill its `EDIT THIS` regions, the code beside it) is still the change, and is attacked.
+
 ## 2. Spawn the attacker
 
 Use the Agent tool with a **general-purpose** agent, on the strongest model (the session's own; never a cheaper tier for this). **Launch it with the session inside the attacked issue's worktree, and do not leave that worktree until it reports.** A subagent runs in the session's current worktree, not the one its brief names: once the session enters another worktree, Claude Code refuses every command the attacker runs against its own, and the round comes back with nothing run. Run it in the background only if your other work is in that same worktree. For a change to authentication, authorization, tenant isolation or money, spawn **two** attackers in parallel that share nothing; act on the union of their findings, and record how many each found and how many they shared. The prompt, filled in:
@@ -39,6 +133,12 @@ You are attacking a change in <repo> that you did not write. Your job is to make
 
 THE CHANGE: <base>..HEAD (`git diff <base>..HEAD`). Changed behaviours:
 <the list from step 1>
+
+NOT THE CHANGE (the guards emit or prescribe this text; do not attack it):
+<the NOT THE CHANGE list from step 1, one region per line with its source>
+Attack how the change uses this text, never the text itself. A real defect you find inside one of
+these regions is a GUARD DEFECT: report it under that heading, with its reproduction, and propose no
+local patch and no replacement mechanism; the author escalates it to the guard's maintainer.
 
 For each behaviour, ask how a realistic input, state or environment makes it do the wrong thing, and
 REPRODUCE it. The attacker you play has none of the operator's access: a user, another tenant, an API
@@ -57,8 +157,11 @@ produces count. Attack in this order:
    a standalone entry point that skips app.main's imports, a config default that differs in prod;
 5. everything else in the behaviour list.
 
-EVIDENCE BAR: a finding counts only when reproduced, as a failing test committed nowhere yet (write it
-under <scratch dir>) or as a probe against the dev stack with its output. Show a control that passes,
+EVIDENCE BAR: a finding counts only when reproduced, as a failing test committed nowhere yet or as a
+probe against the dev stack with its output. A test is `tests/test_adversarial_<topic>.py`, run with
+`make test-one FILES=tests/test_adversarial_<topic>.py`: the test image and the isolated stack are
+the repo's own, prebuilt by its test block, so you build no image, write no harness and read no
+compose file to run it. Show a control that passes,
 so the failure is the change's, not the harness's. A suspicion you tried and could not reproduce is
 UNREPRODUCED, with why. One you could not try (the run errored or timed out, a service or harness you
 could not set up) is INCONCLUSIVE, with what stopped you: never report it as clean.
@@ -80,8 +183,9 @@ so a script's mistake lands on every session there. Every script you run:
   the code under attack read-only. The image already holds what the script needs (the repo's test
   image, or `python:3-slim` for a stdlib script); nothing is installed at run time. A stand-in tool
   (`gh`, `docker`, `git`) lives in /s/bin, on PATH inside that container only. Two runs leave it: the
-  probe of the throwaway stack above, on its `--internal` network, and the repo's own `make test-one`
-  for your one test file, which runs its own container;
+  probe of the throwaway stack above, on its `--internal` network, and `make test-one
+  FILES=tests/test_adversarial_<topic>.py` for your test file, which runs it in the repo's own test
+  image on the test block's isolated stack;
 - is a file you wrote with the file tool before the first `docker run` that mounts it (docker makes a
   missing mount source as an empty directory owned by root);
 - is run by one plain `docker run` per step, naming that script: no `&&` chain, heredoc or pipe into a filter,
@@ -91,15 +195,16 @@ so a script's mistake lands on every session there. Every script you run:
 A round in which nothing executed is INCONCLUSIVE, with what stopped it, never "no breaks".
 
 CONSTRAINTS: read-only on the repo except files under <scratch dir>, and one test file of your own
-in the repo's tests/ (`tests/test_adversarial_<topic>.py`) when a finding needs the repo's own test
-harness (`make test-one`): name it in your report, and the author moves it into the suite or deletes
+in the repo's tests/ (`tests/test_adversarial_<topic>.py`, run with `make test-one
+FILES=tests/test_adversarial_<topic>.py`): name it in your report, and the author moves it into the suite or deletes
 it. No commits, pushes or tracker writes. Run plain commands from the
 worktree root: no `git -C <path>`, no `cd` elsewhere, no path computed at run time (`$PWD`,
 `$(...)`); write files with the file tool. A command the session or a hook refuses is INCONCLUSIVE,
 naming the refusal, never a pass.
 
 REPORT: a table of CONFIRMED findings, most severe first: behaviour, what goes wrong, the reproducing
-test or probe, the one-line fix. Then INCONCLUSIVE ones with what stopped you. Then UNREPRODUCED ones
+test or probe, the one-line fix. Then GUARD DEFECTS: findings inside a NOT THE CHANGE region, each with its
+region, its reproduction and no fix. Then INCONCLUSIVE ones with what stopped you. Then UNREPRODUCED ones
 with the reason. Then NOT IN SCOPE: findings outside the attacker above, one line each. Then what you did not attack. Then every host your scripts connected to, read from the scripts and their output.
 ```
 
@@ -110,14 +215,14 @@ In a re-attack round (step 4), add to the prompt: `ALREADY FOUND AND FIXED (do n
 - **Merge duplicates first.** Two findings with the same reproduction and the same failing line are one finding, whatever their titles say: fix and test it once.
 - **Every CONFIRMED finding is fixed in this work**, and its reproducing test is moved into the suite and committed. Run it against the code without the fix first and record its failing line (`/wrap-up` step 2).
 - A finding whose fix is genuinely the owner's call (scope the owner set, money, data semantics) is one question to the owner, asked now (`luxarch --doc FLEET-AGENT-CONDUCT-STANDARD`, "Asking the owner"). The change waits on the answer, and the red stays red until it is decided.
-- A finding in a fleet guard or emitted asset is a `/escalate`, not a local fix.
+- **A finding in what a guard emits or prescribes is a `/escalate`, never a local fix.** That is every GUARD DEFECT, and any finding inside a NOT THE CHANGE region (step 1): an emitted asset, or text copied word for word from a playbook remedy or a rule's fix text. Never patch that text, and never replace it with a mechanism of your own: the escalation carries the reproduction, and the text stays as the guard ships it while it is open.
 - **INCONCLUSIVE stays open.** Uncertainty never clears a finding: re-run that attack yourself, removing what stopped the attacker, until it reproduces (then it is CONFIRMED and fixed) or runs clean against a passing control. It never counts toward a clean pass.
 - **UNREPRODUCED is probed again, by you.** Each UNREPRODUCED suspicion is re-probed by the author with the attacker's reason in hand, until it reproduces (then it is CONFIRMED and fixed) or the probe shows it is not a defect, with that probe and its control in your report. A guess is never fixed without a reproduction, and never left unprobed.
 - NOT IN SCOPE findings (step 0) get one line each in your report: they need no flaw in the change.
 
 ## 4. Attack the fixes: a fresh attacker each round, until a round is clean
 
-The fixes are new code, and nobody has attacked them. When round 1 confirmed anything, spawn a **new** attacker (a new agent, never the round-1 one continued) on the change as it now stands, with the earlier findings listed as already fixed (step 2). Act on its report as in step 3. **Repeat until a round confirms nothing**: a round that finds nothing ends the loop. If round 3 still confirms findings, the design is not converging: stop patching it. Ask the owner ONE question before building anything else: the round counts and a simpler design, in one line, that still does everything the change was asked to do (the hard part included; a design that drops it is not simpler, it is smaller). Build it on the owner's answer, and attack it from round 1.
+The fixes are new code, and nobody has attacked them. When round 1 confirmed anything, spawn a **new** attacker (a new agent, never the round-1 one continued) on the change as it now stands, with the earlier findings listed as already fixed (step 2). Act on its report as in step 3. **Repeat until a round confirms nothing**: a round that finds nothing ends the loop. If round 3 still confirms findings, the design is not converging: stop patching it. Ask the owner ONE question before building anything else: the round counts and a simpler design, in one line, that still does everything the change was asked to do (the hard part included; a design that drops it is not simpler, it is smaller). Build it on the owner's answer, and attack it from round 1. **When the change clears a guard red, the simpler design is the guard's prescribed form**: the rule's fix text or its playbook's remedy, applied word for word. Where that form does not fit, the answer is a `/escalate` (`Kind: remedy-fails`), not a question. Never a new design of your own, and never a new dependency added to defend one.
 
 **Nothing confirmed is left.** Every confirmed finding is fixed, with its test, before the change lands. None ships as a stated limit, a follow-up issue or a line in a close summary (`luxarch --doc FLEET-AGENT-CONDUCT-STANDARD`, "Work what you find; never defer it").
 

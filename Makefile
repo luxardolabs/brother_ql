@@ -44,9 +44,9 @@ LUX_REGISTRY ?=
 # trails the published :latest (it is the first step of `make check`), and
 # `make guard-upgrade` bumps every pin and prints what newly bites. Keep the `:=` form —
 # guard-upgrade's sed rewrites exactly these three lines.
-LUXARCH_VERSION  := 0.372.0
-LUXLINT_VERSION  := 0.81.0
-LUXAUDIT_VERSION := 0.20.0
+LUXARCH_VERSION  := 0.377.6
+LUXLINT_VERSION  := 0.84.0
+LUXAUDIT_VERSION := 0.22.1
 
 LUXARCH_IMAGE  ?= $(LUX_REGISTRY)/luxardolabs/luxarch:$(LUXARCH_VERSION)
 LUXLINT_IMAGE  ?= $(LUX_REGISTRY)/luxardolabs/luxlint:$(LUXLINT_VERSION)
@@ -56,7 +56,7 @@ LUXAUDIT_IMAGE ?= $(LUX_REGISTRY)/luxardolabs/luxaudit:$(LUXAUDIT_VERSION)
 REGISTRY = $(LUX_REGISTRY)
 LUXLINT  = $(LUXLINT_IMAGE)
 
-# luxarch:guard-run asset v11 - DO NOT edit this marker line; it is how repo.emitted_assets_current knows your copy is current. Re-emit with `luxarch --emit guard-run`.
+# luxarch:guard-run asset v15 - DO NOT edit this marker line; it is how repo.emitted_assets_current knows your copy is current. Re-emit with `luxarch --emit guard-run`.
 # ── GUARD_RUN: how every guard sees this checkout ───────────────────────────────────────────────────
 # Emitted by `luxarch --emit guard-run`; paste it above the targets that run the guards (`status:`, and
 # `arch:` / `lint:` / `audit:` where they run a guard image).
@@ -90,7 +90,7 @@ override GUARD_MAIN := $(if $(filter command,$(origin GUARD_MAIN)),$(GUARD_MAIN)
 # luxlint read a makefile with (`make -n`, in a copy of the tree, CURDIR naming the real one, each
 # sub-make at its own MAKELEVEL) were refused at the first sub-make, so a correctly wired repo read
 # red. The block's own variables are set with `override` and never
-# exported, so neither `make -e` nor a parent's bare `export` can hand a sub-make other values.
+# exported (but GUARD_SLOT_SH, the slot code each recipe's shell reads), so neither `make -e` nor a parent's bare `export` can hand a sub-make other values.
 # Refused rather than misread: a `-f` path holding two spaces in a row or a tab
 # (MAKEFILE_LIST collapses them: run `make -C`), and a checkout path holding `:` (docker reads it
 # as a mount option). Not refused: under `make -n`, a guard line that make runs anyway (a `+` line,
@@ -102,7 +102,12 @@ unexport CURDIR GUARD_MAIN GUARD_HERE GUARD_PWD GUARD_RUN guard_same guard_dry
 override GUARD_HERE := $(shell set -- $(foreach w,$(MAKEFILE_LIST),'$(subst ','\'',$(w))'); p=; for w do p="$${p:+$$p }$$w"; if [ -f "$$p" ]; then h=$$(cd -P -- "$$(dirname -- "$$p")" && pwd -P); fi; done; printf '%s\n' "$$h")
 override GUARD_PWD := $(shell pwd -P)
 $(if $(and $(filter command,$(origin CURDIR)),$(or $(filter 0,$(MAKELEVEL)),$(guard_dry))),,$(if $(and $(GUARD_HERE),$(call guard_same,$(GUARD_HERE),$(GUARD_PWD)),$(call guard_same,$(GUARD_HERE),$(CURDIR))),,$(if $(filter environment%,$(origin GUARD_MAIN)),$(error REFUSING: GUARD_MAIN comes from the environment, so the caller chose a tree to mount: unset it))$(error REFUSING: make runs in $(GUARD_PWD) (CURDIR $(CURDIR)), not in this makefile's directory $(or $(GUARD_HERE),(not found)), so every guard would read the wrong tree: run make -C <the makefile's directory>)))
-override GUARD_RUN = guard_slot_run() ( $(guard_slot_body) $(guard_capped) ); guard_slot_run $(guard_slot_vals) docker run --rm $(guard_caps) -v '$(subst ','\'',$(CURDIR))':/repo $(if $(GUARD_MAIN),$(if $(call guard_same,$(CURDIR),$(GUARD_MAIN)),,-v '$(subst ','\'',$(GUARD_MAIN))':'$(subst ','\'',$(GUARD_MAIN))':ro))
+# The slot code reaches the recipe's shell in GUARD_SLOT_SH, never in the recipe's text: a recipe line
+# without `@` prints only `eval "$GUARD_SLOT_SH"; guard_slot_run <dir> <count> <job> docker run …`, so
+# a log shows a wait only when a job waits. Set with `export override`: neither the environment nor
+# `make -e` replaces it, and each make hands its recipes its own.
+export override GUARD_SLOT_SH = guard_slot_run() ( $(guard_slot_body) $(guard_capped) )
+override GUARD_RUN = eval "$$GUARD_SLOT_SH"; gs_mem='$(subst ','\'',$(guard_cap_says))'; guard_slot_run $(guard_slot_vals) docker run --rm $(guard_caps) -v '$(subst ','\'',$(CURDIR))':/repo $(if $(GUARD_MAIN),$(if $(call guard_same,$(CURDIR),$(GUARD_MAIN)),,-v '$(subst ','\'',$(GUARD_MAIN))':'$(subst ','\'',$(GUARD_MAIN))':ro))
 #
 # ── Heavy-job slots (v5): at most HEAVY_SLOTS heavy jobs run on this machine at once ─────────────────
 # A full guard scan, the full gate (`make check`) and the full test suite each hold one slot for as long
@@ -118,8 +123,12 @@ override GUARD_RUN = guard_slot_run() ( $(guard_slot_body) $(guard_capped) ); gu
 # container `fleet.heavy-slot=<slot file>`, and a slot whose lock is free while a running container
 # carries its label (`docker ps -q --filter label=...` lists one) counts as held: the slot stays
 # taken until that container ends (v9). Where docker cannot be asked, only the lock counts.
-# It is taken with flock(1), or where there is none (macOS) with python3's fcntl.flock on the same
-# descriptor; with neither, the job is refused, naming both.
+# Under the land queue a guard container also carries `fleet.land-run=<id>` (LUXARCH_LAND_RUN,
+# which the queue sets per command): killing a docker CLI leaves its container running, so the
+# queue removes a command's containers when it stops that command at its time limit.
+# It is taken with util-linux flock(1), or where there is none (macOS, or another flock that may
+# lack its options) with python3's fcntl.flock on the same descriptor; with neither, the job is
+# refused, naming both. The code is POSIX sh, so macOS's /bin/sh (bash 3.2) and BSD tools run it.
 # The slot code runs in the recipe's own shell and holds under `set -e` there, as the fleet's
 # recipes run: a held slot, a slot file another job made first or an ancestor that exits mid-walk
 # moves the job on, never ends it.
@@ -130,18 +139,66 @@ override GUARD_RUN = guard_slot_run() ( $(guard_slot_body) $(guard_capped) ); gu
 #   - TARGETED runs take none: a GUARD_RUN naming `--rule <id>` (a value holding more than blanks
 #     and commas, which luxarch drops, so `--rule ' '` runs every rule), or a flag that scans nothing
 #     (`--emit*`, `--doc`, `--docs`, `--playbook`, `--version`, `--list-rules`, `--changelog`,
-#     `--new-rules`, `--coverage-ratchet`, `--help`), and `make test-fast PYTEST_ARGS=<…>`. Every
-#     other guard run is a full scan and takes one: `--path <file>` alone too, which narrows only
-#     what is shown while every rule still reads the whole repo.
+#     `--new-rules`, `--coverage-ratchet`, `--help`), a luxarch run with `--path <file>` (a value
+#     holding more than blanks), which from luxarch 0.373.0 runs only the per-file rules on the named
+#     files, and `make test-fast PYTEST_ARGS=<…>`. The image is read as docker reads it: the first
+#     word after `docker run` that is no option and no option's value (`-v <mount>`, `--name <x>`,
+#     `-e <K=V>`). It is `luxarch:<version>` at 0.373.0 or later, or a checkout's own
+#     `luxarch:local-<hash>`. Only the words after it are the guard's, so `--path` and the modes that
+#     read the whole repo (`--plan`, `--sweep`, `--ratchet`, `--json`) are read there, and an
+#     `--entrypoint` anywhere makes it a full scan. Every other guard run is a full scan and takes
+#     one: `--path` on an older image, under another tag, or on another guard, too.
 #   - NESTED heavy jobs take no second slot: a job whose descriptor 9 is open on one of slots
 #     1..HEAVY_SLOTS and holds its lock runs inside the job that took it (`check` running `test`
 #     running a scan), so it starts at once, at HEAVY_SLOTS=1 too. So does a job one of whose
-#     ancestor processes has descriptor 9 open on such a slot while it is locked (read from /proc),
+#     ancestor processes has descriptor 9 open on a slot while it is locked (read from /proc),
 #     which finds the holder through a process that closed the descriptors it inherited (Python's
-#     subprocess does by default). That job opens the slot on
+#     subprocess does by default). An ancestor's slot counts whatever this job's own HEAVY_SLOTS is
+#     (every slot file in the directory, `slot.1` up to the first number with no file): a job that
+#     reads a smaller count than its holder (another makefile, or the machine's size read when docker
+#     could not answer) still runs inside the holder's slot, where waiting for a slot of its own
+#     would hold one slot while waiting for another. Where neither the descriptor nor /proc leads
+#     back (macOS has no /proc; a job reparented or started with its descriptors closed), the
+#     environment does: every job that holds or runs in a slot exports FLEET_HEAVY_SLOT=<pid>:<start
+#     time>:<slot file> (its shell's pid, that process's start time from `ps -o lstart=`, read in UTC
+#     and the C locale so a child with another TZ or locale reads the same time, or /proc where
+#     there is no ps), which sub-makes, parallel legs, background shells and Python children
+#     inherit. A job trusts it only when that slot file is in its own HEAVY_SLOT_DIR, a process with
+#     that pid runs and started at that time (a reused pid did not), and the slot's lock is held; a
+#     stale or malformed token is ignored. That job opens the slot on
 #     descriptor 9 itself and waits in the background to take the lock, so it keeps the slot
-#     after its ancestor exits, for as long as it runs. No variable can claim either: the descriptor and the lock are the
-#     proof.
+#     after its ancestor exits, for as long as it runs. The waiter holds descriptor 9 and no other:
+#     it closes 0 and 3 to 8, so a lock its job holds there (a gate leg's place on 8, a recipe's
+#     own `flock`) ends with the job, not with the slot the waiter waits for. A held lock is the proof on every path: no
+#     descriptor or token earns a slot whose lock nobody holds.
+#   - HOW MANY (v15): unset, HEAVY_SLOTS is a ceiling from the machine's capacity as docker reports
+#     it (`docker info`, asked once per make): one slot per 2 CPUs, and no more than 85% of its memory
+#     holds at HEAVY_MEMORY each, at least 1; 3 where docker cannot say. So the caps of every slot
+#     never add up past 85% of the memory. HEAVY_MEMORY, each container's hard cap and what one job
+#     is counted at, is 9g by default (half of two thirds of a machine where that is less, or all of
+#     two thirds where half would be under 4g): a gate's two legs then run at 4.5g each, above the
+#     4143 MiB a full luxarch scan of the fleet's largest repo peaked at. A 32-CPU, 57 GiB machine
+#     runs up to 5, a 32-CPU, 96 GiB one up to 9, a 64-CPU, 128 GiB one up to 12.
+#   - ADMITTED BY USE (v15): below the ceiling, a job takes a free slot while no other slot is held,
+#     or while the machine's available memory (`MemAvailable`, /proc/meminfo) covers HEAVY_MEMORY for
+#     it and for every job admitted in the last minute (their memory is not in use yet; each admission touches its own `slot.<n>.at.<uid>`). Admission
+#     runs under one lock in HEAVY_SLOT_DIR (`.admit`), so jobs starting together are counted one by
+#     one. A job that waits says why, naming only the jobs that hold a slot: every slot in use, or the
+#     memory available and what it needs. With no /proc (macOS) only the ceiling applies.
+#     Set HEAVY_SLOTS or HEAVY_MEMORY in Makefile.local to size a machine by hand; a count whose caps
+#     add up past 85% of the memory says so once on stderr.
+#     HEAVY_MEMORY is read as docker reads a size (24g, 24GB, 24GiB and 24576MB are one size); a
+#     value docker would not read is refused.
+#   - A GATE'S LEGS SHARE ITS SLOT (v14): the check gate holds one slot and runs its legs at once,
+#     so its legs split that slot's HEAVY_MEMORY. Each container a leg runs is capped at
+#     HEAVY_LEG_MEMORY (half the slot's HEAVY_MEMORY, in whole MiB, unless Makefile.local sets it;
+#     never more than the slot's HEAVY_MEMORY), and the gate runs at once only as many legs as fit
+#     (HEAVY_MEMORY / HEAVY_LEG_MEMORY, at least 1: two by default); the next leg waits inside the gate until one ends. A leg reads its cap from
+#     FLEET_HEAVY_LEG (MiB), which the gate exports after its fatal steps, which run alone at the
+#     whole HEAVY_MEMORY. A value that is not a whole number of MiB at most this job's own budget is
+#     ignored, so the variable can only lower a cap, never raise one. A gate that is itself a leg
+#     shares out that leg's cap. A job outside a gate (a plain `make test`) keeps the whole
+#     HEAVY_MEMORY. HEAVY_LEG_MEMORY is machine configuration, read as HEAVY_MEMORY is.
 #   - HEAVY_SLOTS and HEAVY_SLOT_DIR are machine settings: set them in Makefile.local (`HEAVY_SLOTS :=
 #     2`, a whole number from 1 to 9999). From the environment, the command line or `--eval` they
 #     are refused, as check refuses CHECK_LEGS: a value set in passing would let one caller choose
@@ -158,8 +215,12 @@ override GUARD_RUN = guard_slot_run() ( $(guard_slot_body) $(guard_capped) ); gu
 # The cap counts slots 1..HEAVY_SLOTS of each caller, so a caller with a larger setting
 # (or a second makefile given with `-f` that sets one) uses more slots than one with a smaller; a
 # process a job starts that outlives it (a backgrounded daemon) keeps the descriptor, and so the slot,
-# until it exits; where there is no /proc (macOS) a job started through a process that closed its
-# descriptors is not seen as nested and waits for a slot of its own; and an ancestor shell that opens
+# until it exits; a job whose environment was cleared (`env -i`) and whose descriptors were closed
+# is not seen as nested where there is no /proc (macOS), and waits for a slot of its own; a job
+# a gate's leg starts with its environment cleared (`env -i`) loses FLEET_HEAVY_LEG and runs at the
+# whole HEAVY_MEMORY beside the gate's other legs; a
+# FLEET_HEAVY_SLOT copied from a live holder (its pid, start time and slot) makes a job read as
+# nested in that slot; and an ancestor shell that opens
 # a held slot file on descriptor 9 by hand makes its children read as nested in that slot.
 # Also as built: a `--rule` substring that matches many rules (`--rule .`) is taken as
 # targeted; a job nested through an ancestor runs unlocked from the moment it finds the ancestor's
@@ -172,62 +233,129 @@ override GUARD_RUN = guard_slot_run() ( $(guard_slot_body) $(guard_capped) ); gu
 # jobs refuse; a `slot.<n>.who` left by another user cannot be replaced, so waiters may name an
 # earlier job; and a command that unlocks its inherited descriptor 9 (`flock -u 9`) frees its job's
 # slot.
-HEAVY_SLOTS ?= 3
+# The machine's size as docker reports it (its CPUs, and its memory in MiB), asked once per make.
+override guard_machine = $(eval override guard_machine := $(shell docker info --format '{{.NCPU}} {{.MemTotal}}' 2>/dev/null | awk '$$1 ~ /^[0-9]+$$/ && $$2 ~ /^[0-9]+$$/ { printf "%d %d\n", $$1, $$2 / 1048576; exit }'))$(guard_machine)
+# A size in MiB (the variable named), read as docker reads a size: a number, then an optional k, m,
+# g, t or p (any case), an optional `i` and an optional `b`, so 24g, 24GB, 24GiB and 24576MB are one
+# size, and a bare number is bytes. HEAVY_MEMORY and HEAVY_LEG_MEMORY are read so, once per make, and
+# a value docker would not read is refused, naming it: read as no size, the slot count would follow
+# the machine and overcommit it.
+override guard_size_mib = $(shell printf '%s\n' '$(subst ','\'',$($(1)))' | awk '{ v = tolower($$0); sub(/b$$/, "", v); sub(/i$$/, "", v); u = substr(v, length(v)); if (u ~ /^[kmgtp]$$/) v = substr(v, 1, length(v) - 1); else u = ""; sub(/ $$/, "", v); if (v !~ /^[0-9]+(\.[0-9]+)?$$/) { print "x"; exit } n = v + 0; if (u == "p") n *= 1073741824; else if (u == "t") n *= 1048576; else if (u == "g") n *= 1024; else if (u == "k") n /= 1024; else if (u == "") n /= 1048576; if (n < 1) n = 1; printf "%d\n", n; exit }')
+override guard_memory_mib = $(eval override guard_memory_mib := $(call guard_size_mib,HEAVY_MEMORY))$(if $(filter-out x,$(guard_memory_mib)),,$(error REFUSING: HEAVY_MEMORY is "$(HEAVY_MEMORY)", not a size docker reads (a number with k, m, g or t, as in 24g, 24GiB or 24576m): set it in Makefile.local))$(guard_memory_mib)
+override guard_leg_mib = $(eval override guard_leg_mib := $(call guard_size_mib,HEAVY_LEG_MEMORY))$(if $(filter-out x,$(guard_leg_mib)),,$(error REFUSING: HEAVY_LEG_MEMORY is "$(HEAVY_LEG_MEMORY)", not a size docker reads (a number with k, m, g or t, as in 24g, 24GiB or 24576m): set it in Makefile.local))$(guard_leg_mib)
+# The cap of one leg of a gate, in MiB: FLEET_HEAVY_LEG from the environment (the gate exports it) when
+# it is a whole number no larger than HEAVY_MEMORY; else empty, and the job runs at HEAVY_MEMORY.
+override guard_leg_env = $(eval override guard_leg_env := $(if $(filter environment%,$(origin FLEET_HEAVY_LEG)),$(shell awk -v v='$(subst ','\'',$(FLEET_HEAVY_LEG))' -v m='$(guard_memory_mib)' 'BEGIN { if (v ~ /^[1-9][0-9]*$$/ && length(v) < 10 && v + 0 <= m + 0) print v + 0 }')))$(guard_leg_env)
+# The memory every capped container of this job runs at, and how a run killed at it names it.
+override guard_cap = $(if $(guard_leg_env),$(guard_leg_env)m,$(HEAVY_MEMORY))
+override guard_cap_says = $(if $(guard_leg_env),HEAVY_LEG_MEMORY $(guard_leg_env)m$(guard_comma) one leg of a gate,HEAVY_MEMORY $(HEAVY_MEMORY))
+override guard_comma := ,
+# A gate shares out this job's budget (HEAVY_MEMORY, or its own leg cap when the gate is itself a
+# leg): each leg at HEAVY_LEG_MEMORY or the whole budget, whichever is less, as many at once as fit.
+override guard_leg_cap = $(shell awk -v m='$(or $(guard_leg_env),$(guard_memory_mib))' -v l='$(guard_leg_mib)' 'BEGIN { print (l + 0 < m + 0 ? l : m) + 0 }')
+override guard_leg_fit = $(shell awk -v m='$(or $(guard_leg_env),$(guard_memory_mib))' -v l='$(guard_leg_mib)' 'BEGIN { k = int(m / l); print (k < 1 ? 1 : k) }')
+# The memory one job is counted at, in MiB: its cap, HEAVY_MEMORY.
+override guard_per_slot = $(guard_memory_mib)
+override guard_default_slots = $(eval override guard_default_slots := $(or $(shell set -- $(guard_machine); [ $$# = 2 ] || exit 0; awk -v c="$$1" -v m="$$2" -v p='$(guard_per_slot)' 'BEGIN { if (p < 256) p = 256; n = int(c / 2); k = int(m * 0.85 / p); if (k < n) n = k; if (n < 1) n = 1; if (n > 9999) n = 9999; print n }'),3))$(guard_default_slots)
+HEAVY_SLOTS ?= $(guard_default_slots)
 HEAVY_SLOT_DIR ?= /var/tmp/fleet-heavy-slots
 # ── Heavy-job caps: how much of the machine one guard or test container may take ────────────────────
 # Every guard run (and the test block's suite) runs with `--memory=HEAVY_MEMORY` (swap included, so it
-# cannot spill). Without it one run that grows (a full scan of a large repo reached 5-7 GB) shares the
-# Docker VM's memory with the app and its database, and when the VM runs out the kernel's OOM killer
+# cannot spill), or at HEAVY_LEG_MEMORY as one leg of a gate (v14, above). Every container a gate's
+# leg starts is capped so: the emitted db-verify and gitleaks blocks pass these caps too, and a leg
+# that runs two containers at once splits its cap between them (`guard_caps_at`). Without it one run that
+# grows (a full scan of a large repo reached 5-7 GB) shares the Docker VM's memory with the app and
+# its database, and when the VM runs out the kernel's OOM killer
 # picks whichever it likes: on one Mac it took the app and Postgres. Capped, a run that hits its own
 # limit is the one killed, exit 137, and it says so. Machine configuration, like HEAVY_SLOTS, set in
-# Makefile.local; unset, it is two thirds of the Docker VM's memory shared among HEAVY_SLOTS (`docker
-# info`; 6 GiB on a 27 GiB Docker Desktop VM), or 6g where docker cannot say. HEAVY_CPUS, when set,
+# Makefile.local; unset, it is 9g, or half of two thirds of the Docker VM's memory where that is less
+# (all of two thirds where half would be under 4g; `docker info`); 6g where docker cannot say. HEAVY_CPUS, when set,
 # adds `--cpus`; unset there is no CPU cap (a suite that sizes its workers from the host's cores, as
 # pytest-xdist's `-n auto` does, would run them all inside the quota).
 # Each also runs at `--oom-score-adj=500`, so when the VM runs out anyway the kernel kills a guard
 # or test container before the app and its database, which compose ranks at -500
 # (`repo.compose_oom_ranked`).
-# (recursive, so `docker info` runs only when a capped run expands it, never on every parse)
-HEAVY_MEMORY ?= $(or $(shell docker info --format '{{.MemTotal}}' 2>/dev/null | awk -v n='$(HEAVY_SLOTS)' '$$1 ~ /^[0-9]+$$/ { n += 0; if (n < 1) n = 3; m = int($$1 * 2 / 3 / n / 1048576); if (m < 1024) m = 1024; print m "m"; exit }'),6g)
+# (recursive, so `docker info` runs only when a heavy-job setting is expanded, once per make)
+override guard_default_memory = $(or $(shell set -- $(guard_machine); [ $$# = 2 ] || exit 0; awk -v m="$$2" 'BEGIN { t = int(m * 2 / 3); k = int(t / 2); if (k > 9216) k = 9216; if (k < 4096) k = t; if (k < 1024) k = 1024; print k "m" }'),6g)
+HEAVY_MEMORY ?= $(guard_default_memory)
+# Unset, one leg of a gate is capped at half the slot's HEAVY_MEMORY (whole MiB, at least 1), so a
+# gate runs two legs at once and each leg's suite keeps room for one test that grows.
+override guard_default_leg_memory = $(shell awk -v m='$(guard_memory_mib)' 'BEGIN { k = int(m / 2); if (k < 1) k = 1; print k "m" }')
+HEAVY_LEG_MEMORY ?= $(guard_default_leg_memory)
 HEAVY_CPUS ?=
-unexport HEAVY_SLOTS HEAVY_SLOT_DIR HEAVY_MEMORY HEAVY_CPUS guard_slot guard_slot_vals guard_slot_body guard_caps guard_capped
-override guard_caps = $(foreach v,HEAVY_MEMORY HEAVY_CPUS,$(if $(filter environment% command,$(origin $(v))),$(error REFUSING: $(v) comes from the $(origin $(v)), so the caller chose how much of this machine one heavy job may take: set it in Makefile.local)))--oom-score-adj=500 --memory='$(subst ','\'',$(HEAVY_MEMORY))' --memory-swap='$(subst ','\'',$(HEAVY_MEMORY))'$(if $(HEAVY_CPUS), --cpus='$(subst ','\'',$(HEAVY_CPUS))')
+unexport HEAVY_SLOTS HEAVY_SLOT_DIR HEAVY_MEMORY HEAVY_LEG_MEMORY HEAVY_CPUS guard_slot guard_slot_vals guard_slot_body guard_caps guard_capped guard_machine guard_memory_mib guard_per_slot guard_default_slots guard_default_memory guard_default_leg_memory guard_size_mib guard_leg_mib guard_leg_env guard_cap guard_cap_says guard_comma guard_leg_cap guard_leg_fit guard_caps_from guard_cap_mib guard_caps_at
+override guard_caps_from = $(foreach v,HEAVY_MEMORY HEAVY_LEG_MEMORY HEAVY_CPUS,$(if $(filter environment% command,$(origin $(v))),$(error REFUSING: $(v) comes from the $(origin $(v)), so the caller chose how much of this machine one heavy job may take: set it in Makefile.local)))
+override guard_caps = $(guard_caps_from)$(if $(guard_memory_mib),)--oom-score-adj=500 --memory='$(subst ','\'',$(guard_cap))' --memory-swap='$(subst ','\'',$(guard_cap))'$(if $(HEAVY_CPUS), --cpus='$(subst ','\'',$(HEAVY_CPUS))')
+# A job that runs several containers at once splits its cap among them: `$(call guard_caps_at,<MiB>)`
+# caps one of them at that many MiB of this job's guard_cap_mib (its leg cap in a gate, else
+# HEAVY_MEMORY), and the shares it hands out add up to no more than guard_cap_mib.
+override guard_cap_mib = $(or $(guard_leg_env),$(guard_memory_mib))
+override guard_caps_at = $(guard_caps_from)--oom-score-adj=500 --memory=$(strip $(1))m --memory-swap=$(strip $(1))m$(if $(HEAVY_CPUS), --cpus='$(subst ','\'',$(HEAVY_CPUS))')
 # the run, then its exit: 137 is a SIGKILL, which for a capped container is almost always its own limit
-override guard_capped = if [ -z "$$gs_x" ] && [ "$${1:-}" = docker ] && [ "$${2:-}" = run ]; then shift 2; set -- docker run --label "fleet.heavy-slot=$$gs_f" "$$@"; fi; gs_rc=0; "$$@" || gs_rc=$$?; [ "$$gs_rc" != 137 ] || echo "$$gs_job: the container was killed (exit 137), most likely at its memory cap (HEAVY_MEMORY $(HEAVY_MEMORY)): raise HEAVY_MEMORY in Makefile.local, or lower HEAVY_SLOTS so the machine has room" >&2; exit "$$gs_rc"
+override guard_capped = if [ -z "$$gs_x" ] && [ "$${1:-}" = docker ] && [ "$${2:-}" = run ]; then shift 2; set -- docker run --label "fleet.heavy-slot=$$gs_f" $${LUXARCH_LAND_RUN:+--label "fleet.land-run=$$LUXARCH_LAND_RUN"} "$$@"; fi; gs_rc=0; "$$@" || gs_rc=$$?; [ "$$gs_rc" != 137 ] || echo "$$gs_job: the container was killed (exit 137), most likely at its memory cap ($$gs_mem): raise $${gs_mem%% *} in Makefile.local, or lower HEAVY_SLOTS so the machine has room" >&2; exit "$$gs_rc"
 # make's own flags are what MAKEFLAGS holds before ` -- `: a variable's value after it can read like a flag.
 override guard_space := $(subst x,,x x)
 override guard_flags = $(subst :SP:, ,$(firstword $(subst :CUT:, ,$(subst $(guard_space),:SP:,$(subst $(guard_space)--$(guard_space),:CUT:,x $(MAKEFLAGS))))))
-override guard_slot_vals = $(foreach v,HEAVY_SLOTS HEAVY_SLOT_DIR,$(if $(filter environment% command,$(origin $(v))),$(error REFUSING: $(v) comes from the $(origin $(v)), so the caller chose how many heavy jobs this machine runs at once: set it in Makefile.local)))$(if $(filter --eval=%,$(MAKEFLAGS)),$(error REFUSING: --eval adds makefile text from the command line, which could choose the heavy-job slots: put it in Makefile.local))$(if $(guard_dry),,$(if $(filter -I% --include-dir%,$(guard_flags)),$(error REFUSING: -I lets make read a Makefile.local from another directory, which could choose the heavy-job slots: run without it)))'$(subst ','\'',$(HEAVY_SLOT_DIR))' '$(subst ','\'',$(HEAVY_SLOTS))' '$(subst ','\'',make $@ in $(CURDIR))'
+override guard_slot_vals = $(foreach v,HEAVY_SLOTS HEAVY_SLOT_DIR,$(if $(filter environment% command,$(origin $(v))),$(error REFUSING: $(v) comes from the $(origin $(v)), so the caller chose how many heavy jobs this machine runs at once: set it in Makefile.local)))$(if $(filter --eval=%,$(MAKEFLAGS)),$(error REFUSING: --eval adds makefile text from the command line, which could choose the heavy-job slots: put it in Makefile.local))$(if $(guard_dry),,$(if $(filter -I% --include-dir%,$(guard_flags)),$(error REFUSING: -I lets make read a Makefile.local from another directory, which could choose the heavy-job slots: run without it)))'$(subst ','\'',$(HEAVY_SLOT_DIR))' '$(subst ','\'',$(HEAVY_SLOTS))' '$(subst ','\'',make $@ in $(CURDIR))' '$(guard_memory_mib):$(subst ','\'',$(HEAVY_MEMORY))' '$(guard_per_slot)'
 override guard_slot = $(if $(guard_dry),:,set -- $(guard_slot_vals); $(guard_slot_body) :)
-override guard_slot_body = gs_d=$$1 gs_n=$$2 gs_job=$$3; shift 3; \
+override guard_slot_body = gs_d=$$1 gs_n=$$2 gs_job=$$3 gs_ov=$$4 gs_rq=$$5; shift 5; \
   case "$$gs_n" in (""|0*|*[!0-9]*|?????*) echo "REFUSING: HEAVY_SLOTS is \"$$gs_n\", not a whole number from 1 to 9999: set it in Makefile.local" >&2; exit 2;; esac; \
-  gs_x=; gs_p=; for gs_a in "$$@"; do case "$$gs_p" in (--rule) case "$$gs_a" in (*[![:space:],]*) gs_x=1;; esac;; esac; \
-    case "$$gs_a" in (--rule=*[![:space:],]*|--emit|--emit=?*|--emit-*|--doc|--doc=?*|--docs|--playbook|--playbook=?*|--version|--list-rules|--changelog|--new-rules|--coverage-ratchet|--help) gs_x=1;; esac; gs_p=$$gs_a; done; \
+  gs_x=; gs_p=; gs_pa=; gs_nw=; gs_la=; gs_im=; gs_rn=; gs_sk=; for gs_a in "$$@"; do case "$$gs_p" in (--rule) case "$$gs_a" in (*[![:space:],]*) gs_x=1;; esac;; (--path) [ -z "$$gs_im" ] || case "$$gs_a" in (*[![:space:]]*) gs_pa=1;; (*) gs_nw=1;; esac;; esac; \
+    case "$$gs_a" in (--rule=*[![:space:],]*|--emit|--emit=?*|--emit-*|--doc|--doc=?*|--docs|--playbook|--playbook=?*|--version|--list-rules|--changelog|--new-rules|--coverage-ratchet|--help) gs_x=1;; (--entrypoint|--entrypoint=*) gs_nw=1;; esac; \
+    if [ -n "$$gs_im" ]; then case "$$gs_a" in (--path=*[![:space:]]*) gs_pa=1;; (--path=*|--pl*|--sw*|--ra*|--js*) gs_nw=1;; esac; \
+    elif [ -z "$$gs_rn" ]; then [ "$$gs_a" != run ] || gs_rn=1; \
+    elif [ -n "$$gs_sk" ]; then gs_sk=; \
+    else case "$$gs_a" in (-v|--volume|-e|--env|--env-file|--name|-h|--hostname|-w|--workdir|--network|--net|--network-alias|-u|--user|-l|--label|--label-file|--mount|--platform|-m|--memory|--memory-swap|--memory-reservation|-c|--cpu-shares|--cpus|--cpuset-cpus|--oom-score-adj|--add-host|--cap-add|--cap-drop|--device|--dns|--group-add|--ipc|--pid|--uts|--userns|--cgroupns|--security-opt|--tmpfs|--ulimit|--shm-size|--log-driver|--log-opt|-p|--publish|--expose|--runtime|--gpus|--restart|--stop-signal|--stop-timeout|--cidfile|--pull|--volumes-from|--link|--ip|--ip6|--mac-address|--health-cmd|--health-interval|--health-retries|--health-timeout|--isolation|--attach|-a) gs_sk=1;; (-*) ;; \
+      (*) gs_im=1; case "$$gs_a" in (luxarch:local-?*|*/luxarch:local-?*) gs_la=1;; (luxarch:[0-9]*|*/luxarch:[0-9]*) \
+      gs_mj=$$(expr "x$$gs_a" : '.*luxarch:\([0-9][0-9]*\)\.' || :); gs_mn=$$(expr "x$$gs_a" : '.*luxarch:[0-9][0-9]*\.\([0-9][0-9]*\)' || :); \
+      if [ -n "$$gs_mj" ] && [ -n "$$gs_mn" ] && { [ "$$gs_mj" -gt 0 ] || [ "$$gs_mn" -ge 373 ]; }; then gs_la=1; fi;; esac;; esac; fi; gs_p=$$gs_a; done; \
+  [ -z "$$gs_pa" ] || [ -n "$$gs_nw" ] || [ -z "$$gs_la" ] || gs_x=1; \
   gs_who() { gs_t=$$(mktemp "$$gs_d/.who.XXXXXX") && { printf "%s\n" "$$gs_job (shell pid $$$$, user $$(id -un 2>/dev/null))" > "$$gs_t"; chmod 644 "$$gs_t"; mv -f "$$gs_t" "$$gs_f.who" 2>/dev/null || rm -f "$$gs_t"; }; }; \
+  gs_free() { awk '$$1 == "MemAvailable:" { print int($$2 / 1024); f = 1; exit } END { if (!f) print "" }' /proc/meminfo 2>/dev/null; }; \
+  gs_held() { [ -f "$$gs_d/slot.$$1" ] || return 1; ( exec 9<"$$gs_d/slot.$$1"; gs_lock ) 2>/dev/null; [ $$? = 75 ]; }; \
+  gs_room() { gs_ot=0; gs_rc=0; gs_j=1; while [ "$$gs_j" -le "$$gs_n" ]; do if [ "$$gs_j" != "$$1" ] && gs_held "$$gs_j"; then gs_ot=$$((gs_ot + 1)); \
+      [ -z "$$(find "$$gs_d" -maxdepth 1 -name "slot.$$gs_j.at.*" -mmin -1 2>/dev/null)" ] || gs_rc=$$((gs_rc + 1)); fi; gs_j=$$((gs_j + 1)); done; \
+    [ "$$gs_ot" = 0 ] && return 0; gs_fm=$$(gs_free); case "$$gs_fm" in (""|*[!0-9]*) return 0;; esac; gs_nd=$$(( $${gs_rq:-0} * (1 + gs_rc) )); [ "$$gs_fm" -ge "$$gs_nd" ]; }; \
+  gs_admit() { gs_af=$$gs_d/.admit; if [ ! -e "$$gs_af" ] && [ ! -L "$$gs_af" ]; then gs_t=$$(mktemp "$$gs_d/.slot.XXXXXX") && { chmod 644 "$$gs_t"; ln "$$gs_t" "$$gs_af" 2>/dev/null || :; rm -f "$$gs_t"; }; fi; \
+    [ -f "$$gs_af" ] && [ ! -L "$$gs_af" ] && exec 8<"$$gs_af" || return 0; \
+    if [ -n "$$gs_fl" ]; then flock 8; else python3 -I -c "import fcntl; fcntl.flock(8, fcntl.LOCK_EX)"; fi; }; \
   gs_busy() { command -v docker >/dev/null 2>&1 && docker ps -q --filter "label=fleet.heavy-slot=$$1" 2>/dev/null | grep -qE '^[0-9a-f]{12,64}$$'; }; \
-  gs_lock() { if command -v flock >/dev/null 2>&1; then flock -n -E 75 9; else python3 -I -c "import fcntl,os,sys; sys.excepthook=lambda t,v,b: os._exit(75 if t is BlockingIOError else 2); fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)"; fi; }; \
+  gs_fl=; if command -v flock >/dev/null 2>&1 && flock --version 2>/dev/null | grep -q util-linux; then gs_fl=1; fi; \
+  gs_lock() { if [ -n "$$gs_fl" ]; then flock -n -E 75 9; else python3 -I -c "import fcntl,os,sys; sys.excepthook=lambda t,v,b: os._exit(75 if t is BlockingIOError else 2); fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)"; fi; }; \
+  gs_start() { gs_st=$$(TZ=UTC0 LC_ALL=C ps -o lstart= -p "$$1" 2>/dev/null | tr -d ' :') || gs_st=; [ -n "$$gs_st" ] || gs_st=$$(sed -e 's/.*) //' "/proc/$$1/stat" 2>/dev/null | cut -d ' ' -f 20) || gs_st=; printf '%s\n' "$$gs_st"; }; \
   gs_have=; if [ -z "$$gs_x" ]; then gs_i=1; while [ "$$gs_i" -le "$$gs_n" ]; do gs_f=$$gs_d/slot.$$gs_i; \
       if [ /dev/fd/9 -ef "$$gs_f" ] && gs_lock; then gs_have=1; break; fi; gs_i=$$((gs_i + 1)); done; \
+    gs_m=$$gs_n; while [ "$$gs_m" -lt 9999 ] && [ -e "$$gs_d/slot.$$((gs_m + 1))" ]; do gs_m=$$((gs_m + 1)); done; \
+    gs_tk=$${FLEET_HEAVY_SLOT:-}; gs_tp=$${gs_tk%%:*}; gs_tr=$${gs_tk\#*:}; gs_ts=$${gs_tr%%:*}; gs_tf=$${gs_tr\#*:}; gs_tn=$${gs_tf\#"$$gs_d"/slot.}; \
+    case "$$gs_tp:$$gs_tn" in (*[!0-9:]*|:*|*:) ;; (*) if [ -z "$$gs_have" ] && [ "$$gs_tf" = "$$gs_d/slot.$$gs_tn" ] && [ -n "$$gs_ts" ] && [ -f "$$gs_tf" ] \
+      && [ "$$(gs_start "$$gs_tp")" = "$$gs_ts" ] && { ( exec 9<"$$gs_tf"; gs_lock ); [ $$? = 75 ]; }; then gs_have=1; gs_anc=1; gs_f=$$gs_tf; fi;; esac; \
     gs_a=$$PPID; while [ -z "$$gs_have" ] && [ "$$gs_a" -gt 1 ] 2>/dev/null && [ -d "/proc/$$gs_a/fd" ]; do gs_i=1; \
-      while [ "$$gs_i" -le "$$gs_n" ]; do gs_f=$$gs_d/slot.$$gs_i; \
+      [ -e "/proc/$$gs_a/fd/9" ] || gs_i=$$((gs_m + 1)); \
+      while [ "$$gs_i" -le "$$gs_m" ]; do gs_f=$$gs_d/slot.$$gs_i; \
         if [ "/proc/$$gs_a/fd/9" -ef "$$gs_f" ] && { ( exec 9<"$$gs_f"; gs_lock ); [ $$? = 75 ]; }; then gs_have=1; gs_anc=1; break; fi; gs_i=$$((gs_i + 1)); done; \
       gs_a=$$(sed -e "s/.*) . //" -e "s/ .*//" "/proc/$$gs_a/stat" 2>/dev/null) || gs_a=; done; \
-    if [ -n "$${gs_anc:-}" ]; then exec 9<"$$gs_f"; ( if command -v flock >/dev/null 2>&1; then flock 9; else python3 -I -c "import fcntl; fcntl.flock(9, fcntl.LOCK_EX)"; fi && gs_who ) >/dev/null 2>&1 & fi; fi; \
+    if [ -n "$${gs_anc:-}" ]; then exec 9<"$$gs_f"; ( if [ -n "$$gs_fl" ]; then flock 9; else python3 -I -c "import fcntl; fcntl.flock(9, fcntl.LOCK_EX)"; fi && gs_who ) </dev/null >/dev/null 2>&1 3<&- 4<&- 5<&- 6<&- 7<&- 8<&- & fi; fi; \
   if [ -z "$$gs_x$$gs_have" ]; then \
+    if [ -n "$$gs_ov" ] && command -v docker >/dev/null 2>&1; then gs_mt=$$(docker info --format '{{.MemTotal}}' 2>/dev/null) || gs_mt=; case "$$gs_mt" in (""|*[!0-9]*) ;; (*) \
+      awk -v n="$$gs_n" -v p="$${gs_ov%%:*}" -v v="$${gs_ov\#*:}" -v t="$$gs_mt" -v j="$$gs_job" 'BEGIN { m = int(t / 1048576); if (n * p > m * 0.85) printf "%s: HEAVY_SLOTS %d at HEAVY_MEMORY %s each is %d MiB, more than 85%% of the %d MiB docker has (%d MiB): when the jobs grow at once the OOM killer takes guard and test containers mid-run; lower HEAVY_MEMORY or HEAVY_SLOTS in Makefile.local until they fit\n", j, n, v, n * p, m, int(m * 0.85) }' >&2;; esac; fi; \
     if [ -L "$$gs_d" ] || { [ ! -d "$$gs_d" ] && ! mkdir -m 1777 "$$gs_d" 2>/dev/null && [ ! -d "$$gs_d" ]; }; then \
       echo "REFUSING: the heavy-job slot directory $$gs_d (HEAVY_SLOT_DIR) is not a directory this job can use" >&2; exit 2; fi; \
-    gs_w=; gs_r=75; while :; do gs_i=1; \
+    gs_w=; gs_r=75; while :; do gs_admit; gs_i=1; \
       while [ "$$gs_i" -le "$$gs_n" ]; do gs_f=$$gs_d/slot.$$gs_i; \
         if [ ! -e "$$gs_f" ] && [ ! -L "$$gs_f" ]; then gs_t=$$(mktemp "$$gs_d/.slot.XXXXXX") && { chmod 644 "$$gs_t"; ln "$$gs_t" "$$gs_f" 2>/dev/null || :; rm -f "$$gs_t"; }; fi; \
         if [ -L "$$gs_f" ] || [ ! -f "$$gs_f" ] || [ ! -r "$$gs_f" ]; then \
           echo "REFUSING: $$gs_f is not a plain file this job can read, so the heavy-job slots cannot be counted: remove it" >&2; exit 2; fi; \
-        exec 9<"$$gs_f"; gs_r=0; gs_lock || gs_r=$$?; [ "$$gs_r" != 0 ] || ! gs_busy "$$gs_f" || gs_r=75; [ "$$gs_r" = 75 ] || break 2; gs_i=$$((gs_i + 1)); done; \
-      if [ -z "$$gs_w" ]; then gs_w=0; elif [ "$$gs_w" = 0 ]; then gs_w=1; gs_h=; gs_i=1; while [ "$$gs_i" -le "$$gs_n" ]; do gs_o=; gs_f=$$gs_d/slot.$$gs_i.who; \
+        exec 9<"$$gs_f"; gs_r=0; gs_lock || gs_r=$$?; [ "$$gs_r" != 0 ] || ! gs_busy "$$gs_f" || gs_r=75; \
+        if [ "$$gs_r" = 0 ] && ! gs_room "$$gs_i"; then exec 9<&-; gs_r=75; gs_mw=1; break; fi; [ "$$gs_r" = 75 ] || break 2; gs_i=$$((gs_i + 1)); done; \
+      exec 8<&-; \
+      if [ -z "$$gs_w" ]; then gs_w=0; elif [ "$$gs_w" = 0 ]; then gs_w=1; gs_h=; gs_hn=0; gs_i=1; while [ "$$gs_i" -le "$$gs_n" ]; do gs_held "$$gs_i" || { gs_i=$$((gs_i + 1)); continue; }; gs_hn=$$((gs_hn + 1)); gs_o=; gs_f=$$gs_d/slot.$$gs_i.who; \
           if [ -f "$$gs_f" ] && [ ! -L "$$gs_f" ]; then read -r gs_o < "$$gs_f" || :; fi; gs_h="$$gs_h$${gs_h:+; }$${gs_o:-slot $$gs_i: holder unknown}"; gs_i=$$((gs_i + 1)); done; \
-        echo "$$gs_job: waiting for a heavy-job slot ($$gs_n in use in $$gs_d, held by: $$gs_h)" >&2; fi; \
+        if [ -n "$${gs_mw:-}" ]; then echo "$$gs_job: waiting for memory: $$(gs_free) MiB available, this job needs $$gs_nd MiB (HEAVY_MEMORY $$gs_rq MiB, for it and $$gs_rc admitted in the last minute); running ($$gs_hn): $$gs_h" >&2; \
+        else echo "$$gs_job: waiting for a heavy-job slot ($$gs_n in use in $$gs_d, held by: $$gs_h)" >&2; fi; fi; gs_mw=; \
       sleep 1; done; \
     [ "$$gs_r" = 0 ] || { echo "REFUSING: could not lock the heavy-job slot $$gs_f with flock(1) or python3 (exit $$gs_r)" >&2; exit 2; }; \
-    gs_who; fi;
+    gs_who; gs_at=$$gs_f.at.$$(id -u 2>/dev/null || echo 0); [ -L "$$gs_at" ] || touch "$$gs_at" 2>/dev/null || :; exec 8<&-; fi; \
+  if [ -z "$$gs_x" ]; then FLEET_HEAVY_SLOT="$$$$:$$(gs_start $$$$):$$gs_f"; export FLEET_HEAVY_SLOT; fi;
 
 # The test/build base. Matches requires-python (>=3.14) and .luxlint.toml [python].target,
 # so the suite runs on the interpreter the code targets (luxarch repo.python_version_consistent).
@@ -270,17 +398,17 @@ override REFUSE_IGNORED = $(if $(filter-out default,$(origin MAKE_COMMAND))$(sub
 
 ##@ Gates
 
-# luxarch:check-gate asset v6 - DO NOT edit this marker line; it is how repo.emitted_assets_current knows your copy is current. Re-emit with `luxarch --emit check-gate`.
+# luxarch:check-gate asset v9 - DO NOT edit this marker line; it is how repo.emitted_assets_current knows your copy is current. Re-emit with `luxarch --emit check-gate`.
 # ── The fleet gate: every leg runs, then the gate fails naming each red leg ───────────────────────
 # Emitted by `luxarch --emit check-gate`; it replaces a hand-written `check:` line. A gate written as a
 # prerequisite list (`check: … lint mypy test arch …`) stops at the FIRST failing leg: one ruff finding
 # hid a 4,700-test suite, every hidden red cost one more fix-and-rerun cycle, and agents reached for
 # `make -k`, which keeps going but also throws away the fatal steps' fatality.
 #
-# `guard-version-check` and `honest` are fatal and run first, as sub-makes on their own recipe lines: a
-# stale guard or a rule family that scanned nothing makes every later verdict meaningless, and `make -o`
-# can skip a prerequisite, which the recipe could never see. Each ends `|| exit 2`, so it stays fatal
-# under `.ONESHELL`. Every other leg then runs in order. A leg that fails is recorded, never skipped, and the gate exits non-zero naming
+# `guard-version-check` and `honest` are fatal and run first, as sub-makes the recipe starts: a stale
+# guard or a rule family that scanned nothing makes every later verdict meaningless, and `make -o` can
+# skip a prerequisite, which the recipe could never see. Each ends `|| exit 2`, so it stays fatal
+# under `.ONESHELL`. Every other leg then runs. A leg that fails is recorded, never skipped, and the gate exits non-zero naming
 # each one. `repo.makefile_canonical` credits CHECK_LEGS only when this recipe is the asset's own, so
 # a hand-written loop that drops an exit code earns nothing.
 #
@@ -309,34 +437,116 @@ override REFUSE_IGNORED = $(if $(filter-out default,$(origin MAKE_COMMAND))$(sub
 # tell neither from your own. `make -o check`, or `-o` in MAKEFLAGS in the environment, marks `check`
 # itself as made, so nothing here runs, and an untracked Makefile.local can say `.IGNORE`: neither
 # reaches a recipe. The emitted git hooks clear make's flags before they run it.
-# v3: the gate holds one of the machine's heavy-job slots (the guard-run block's `guard_slot`, v4) while
-# its legs run, so a full gate counts once against HEAVY_SLOTS and every scan and suite it starts runs
-# inside that slot instead of waiting for a second one. Its two fatal steps run before it takes the
-# slot, so each of their full scans takes a slot of its own for as long as it runs.
+# v3: the gate holds one of the machine's heavy-job slots (the guard-run block's `guard_slot`, v4) for
+# its whole run, so a full gate counts once against HEAVY_SLOTS and every scan and suite it starts runs
+# inside that slot instead of waiting for a second one. v7: it takes the slot before its two fatal
+# steps, so their full scans run inside it too: a gate waits for a slot once, and never holds one
+# while it waits for another.
 # Each leg ends with a `── make <leg>: <N>s` line, its wall time, so a slow gate says which leg holds
 # the time.
+# v7: the legs run at once, each in its own sub-make with its output in a file of its own, so the gate
+# takes as long as its slowest leg, not the sum of them. Each leg's output is printed whole, in
+# CHECK_LEGS order, as soon as it and every leg before it have finished, and the summary names every
+# red leg. A leg reads no terminal (its stdin is /dev/null).
+# v8: the legs share the memory of the gate's one slot (the guard-run block, v14). Each container a
+# leg runs is capped at HEAVY_LEG_MEMORY (half the slot's HEAVY_MEMORY unless Makefile.local sets
+# it, never more than the slot's HEAVY_MEMORY), and the gate runs at once only as many legs as fit
+# in HEAVY_MEMORY (HEAVY_MEMORY / HEAVY_LEG_MEMORY, at least 1: two by default). Each running leg holds one of those places, a lock
+# on a file in the gate's own run directory that the kernel frees when the leg's last process
+# exits; the next leg waits for a place in CHECK_LEGS order, and once it has waited a second says so
+# on stderr, naming the legs that hold the places (a leg's name goes as the leg ends, so a place a
+# process the ended leg started still holds reads as that). A leg only ever waits on a sibling leg
+# that runs, so no leg waits on itself or on the gate. The fatal steps run first and alone, at the whole
+# HEAVY_MEMORY; the legs read their cap from FLEET_HEAVY_LEG, which the gate exports after them.
+# v9: a heavy leg (CHECK_HEAVY_LEGS, `test` by default) waits for the legs already running to end,
+# then runs alone, capped at the whole slot's HEAVY_MEMORY, and the legs after it start when it
+# ends. A test suite sizes its workers from the cap it is given, so at half the slot it ran half the
+# workers and the gate took about 60% longer. The other legs still share the slot, so the caps of
+# everything a gate runs never pass HEAVY_MEMORY.
+# Under `make -n` nothing runs, so no place is taken and the printed commands show HEAVY_MEMORY.
+# Three gates at HEAVY_SLOTS 3 would otherwise run 18 containers, each capped at the whole HEAVY_MEMORY.
+# v7: a leg that passed is recorded against the tree it passed on, and not run again on that tree for
+# 24 hours: a second `make check` on the same commit (the land queue's retry of a red gate,
+# `make release` after the queue gated that commit) runs only the legs that have not passed there,
+# and says which it took from the record. The record is kept only for a clean checkout (`git status`
+# shows nothing, untracked files included) and is keyed on everything outside the tree a leg reads
+# besides the tree itself: the commit's tree, the legs, the text of every makefile make read
+# (Makefile.local included), the build arguments every image build passes (OS_UPGRADE_DATE, which
+# changes each UTC day, and BUILD_ARGS, as make expands them, less the build's time stamp), and the
+# image ID the docker daemon holds for each guard image the makefile names (LUXARCH, LUXLINT,
+# LUXAUDIT, their _IMAGE forms and GITLEAKS_IMAGE): a leg that builds the image tested yesterday's OS
+# layer, and one that runs a guard ran the image it found, so a new day or a re-tagged image is a new
+# key. The key holds what changes the content a leg tests. The time stamp (`--build-arg
+# BUILD_TIMESTAMP=…` and the `--label org.opencontainers.image.created=…` it feeds) names when an
+# image was built, not what it holds, and it changes every run, so it stays out of the key; every
+# other build argument (BUILD_VERSION, BUILD_COMMIT, which the tree decides) stays in. It lives in
+# git's common directory (`<git dir>/luxarch-gate/`, shared by every worktree of the repository);
+# delete that directory to make every leg run again. The record's `git status` runs with
+# `core.fsmonitor=false` and descriptors 8 and 9 closed, so it starts no fsmonitor daemon (a
+# repository's `core.fsmonitor=true`, as macOS setups enable it) that would hold this gate's slot and
+# a leg's place for as long as the daemon lives. Each gate on a clean tree deletes the records
+# there that hold no pass from the last 24 hours. guard-version-check and honest run every time, and so
+# do two legs that are never recorded: `audit`, whose verdict depends on what it fetches as it runs
+# (the advisories, a released image), so an advisory published since its last pass makes the same
+# tree red, and `gitleaks`, which judges the HISTORY, not the tree: a secret committed and then
+# reverted leaves the tree it was committed on, and the history holds it. Under `make -n` nothing is
+# recorded or reused.
 
 # Setting: the legs, in order, set in the makefile. An app repo's are exactly these; a repo with more
 # legs (a guard's own parity suite) appends them. Removing one reds repo.makefile_canonical ----------
 CHECK_LEGS ?= lint mypy test arch audit gitleaks build-pins
 unexport CHECK_LEGS
+# Setting: the legs that run alone at the whole slot's memory (a test suite), set in the makefile.
+CHECK_HEAVY_LEGS ?= test
+unexport CHECK_HEAVY_LEGS
+# The guard images the record is keyed on (their image IDs, as the docker daemon holds them).
+override gate_images = $(sort $(foreach v,LUXARCH LUXLINT LUXAUDIT LUXARCH_IMAGE LUXLINT_IMAGE LUXAUDIT_IMAGE GITLEAKS_IMAGE,$($(v))))
+unexport gate_images
+# The build arguments the record is keyed on: BUILD_ARGS less the build's time stamp (both spellings).
+override gate_build_args = $(filter-out --build-arg=BUILD_TIMESTAMP=% --label=org.opencontainers.image.created=%,$(subst --label org.opencontainers.image.created=,--label=org.opencontainers.image.created=,$(subst --build-arg BUILD_TIMESTAMP=,--build-arg=BUILD_TIMESTAMP=,$(strip $(BUILD_ARGS)))))
+unexport gate_build_args
 
 check: override MAKEOVERRIDES :=
 .PHONY: check
 check: ## THE fleet gate: runs every leg, then fails naming each red one
-	@$(MAKE) --no-print-directory guard-version-check || exit 2
-	@$(MAKE) --no-print-directory honest || exit 2
 	@$(foreach v,MAKEFLAGS GNUMAKEFLAGS,$(if $(filter command,$(origin $(v))),$(error REFUSING: $(v) is given as a command-line variable, so every leg would inherit flags this gate never saw: pass make's flags as flags)))$(if $(filter-out default,$(origin MAKE_COMMAND)),$(error REFUSING: MAKE_COMMAND is set by the $(origin MAKE_COMMAND), so a leg would not be make))$(if $(filter-out override,$(origin MAKEOVERRIDES)),$(error REFUSING: check's own `override MAKEOVERRIDES :=` is missing or changed, so a command-line variable would reach the legs: re-emit the gate))$(if $(subst $$(MAKE_COMMAND),,$(value MAKE)),$(error REFUSING: MAKE is $(value MAKE), not make's own $$(MAKE_COMMAND), so a leg would not be make))$(if $(and $(filter 1,$(words $(SHELL))),$(filter /bin/sh /usr/bin/sh /bin/bash /usr/bin/bash /bin/dash /usr/bin/dash /bin/zsh /usr/bin/zsh,$(SHELL))),,$(error REFUSING: SHELL is $(SHELL), not a POSIX shell that returns each leg's status))$(if $(or $(findstring i,$(filter-out -%,$(firstword $(MAKEFLAGS)))),$(findstring t,$(filter-out -%,$(firstword $(MAKEFLAGS)))),$(findstring e,$(filter-out -%,$(firstword $(MAKEFLAGS))))),$(error REFUSING: make -i ignores every failure, -t touches the legs instead of running them, and -e lets the environment override the makefile's tools (flags: $(filter-out -%,$(firstword $(MAKEFLAGS)))), so a red leg could pass: run make check without them))$(if $(findstring n,$(filter-out -%,$(firstword $(MAKEFLAGS)))),,$(if $(filter -I% --include-dir%,$(MAKEFLAGS)),$(error REFUSING: -I lets an included file (Makefile.local) come from another directory, into every leg: run make check without it))$(if $(filter --eval=%,$(MAKEFLAGS)),$(error REFUSING: --eval adds makefile text from the command line to every leg: put it in the makefile))$(if $(strip $(MAKEFILES)),$(error REFUSING: MAKEFILES ($(MAKEFILES)) reads other makefiles into every leg: unset it))$(foreach v,CHECK_LEGS MAKE MAKE_COMMAND SHELL .SHELLFLAGS,$(if $(filter environment% command,$(origin $(v))),$(error REFUSING: $(v) comes from the $(origin $(v)), so the caller chose how the legs run: set it in the makefile))))$(if $(strip $(CHECK_LEGS)),,$(error REFUSING: CHECK_LEGS is empty, so no leg would run))$(foreach v,$(filter-out PATH PPID SHELLOPTS BASHOPTS OPTIND UID EUID BASH_VERSINFO,$(.VARIABLES)),$(if $(filter command,$(origin $(v))),case '$(subst ','\'',$(v))' in ([0-9]*|*[!A-Za-z0-9_]*) ;; (*) unset '$(subst ','\'',$(v))';; esac; )) \
-	$(if $(value guard_slot),,$(error REFUSING: the gate holds a heavy-job slot from the guard-run block (v4), which this makefile does not define: paste luxarch --emit guard-run above it))$(guard_slot); \
-	failed=; for leg in $(CHECK_LEGS); do \
-	  printf '\n── make %s\n' "$$leg"; \
-	  started=$$(date +%s); \
-	  $(MAKE) --no-print-directory "$$leg" || failed="$$failed $$leg"; \
-	  printf '── make %s: %ss\n' "$$leg" "$$(($$(date +%s) - started))"; \
+	$(if $(value guard_slot),,$(error REFUSING: the gate holds a heavy-job slot from the guard-run block (v4), which this makefile does not define: paste luxarch --emit guard-run above it))$(if $(value guard_leg_fit),,$(error REFUSING: the gate shares its slot's memory among its legs with the guard-run block's HEAVY_LEG_MEMORY (v14), which this makefile does not define: re-emit luxarch --emit guard-run above it))$(if $(filter environment% command,$(origin HEAVY_LEG_MEMORY)),$(error REFUSING: HEAVY_LEG_MEMORY comes from the $(origin HEAVY_LEG_MEMORY), so the caller chose how much of this machine one leg may take: set it in Makefile.local))$(guard_slot); \
+	$(MAKE) --no-print-directory guard-version-check || exit 2; $(MAKE) --no-print-directory honest || exit 2; \
+	D=$$(mktemp -d) || exit 2; pids=; slots=; trap 'trap "" HUP INT TERM; [ -z "$$pids" ] || kill $$pids 2>/dev/null || :; rm -rf "$$D"' EXIT; trap 'trap "" HUP INT TERM; exit 1' HUP INT TERM; \
+	gl_k=; $(if $(guard_dry),,FLEET_HEAVY_LEG=$(guard_leg_cap); export FLEET_HEAVY_LEG; gl_k=$(guard_leg_fit); gl_m=$(or $(guard_leg_env),$(guard_memory_mib));) \
+	gl_fl=; if command -v flock >/dev/null 2>&1 && flock --version 2>/dev/null | grep -q util-linux; then gl_fl=1; fi; \
+	gl_take() { if [ -n "$$gl_fl" ]; then flock -n -E 75 8; else python3 -I -c "import fcntl,os,sys; sys.excepthook=lambda t,v,b: os._exit(75 if t is BlockingIOError else 2); fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)"; fi; }; \
+	gl_place() { gl_w=; while :; do gl_j=1; while [ "$$gl_j" -le "$$gl_k" ]; do [ -f "$$D/leg.$$gl_j" ] || : > "$$D/leg.$$gl_j" || exit 2; \
+	    exec 8<"$$D/leg.$$gl_j"; gl_r=0; gl_take || gl_r=$$?; if [ "$$gl_r" = 0 ]; then printf 'make %s\n' "$$1" > "$$D/leg.$$gl_j.who"; return 0; fi; exec 8<&-; \
+	    [ "$$gl_r" = 75 ] || { echo "REFUSING: could not lock a leg's place in the gate with flock(1) or python3 (exit $$gl_r)" >&2; exit 2; }; gl_j=$$((gl_j + 1)); done; \
+	  if [ -z "$$gl_w" ]; then gl_w=0; elif [ "$$gl_w" = 0 ]; then gl_w=1; gl_h=; gl_j=1; while [ "$$gl_j" -le "$$gl_k" ]; do gl_o=; [ ! -f "$$D/leg.$$gl_j.who" ] || read -r gl_o < "$$D/leg.$$gl_j.who" || :; gl_h="$$gl_h$${gl_h:+, }$${gl_o:-a process an ended leg left running}"; gl_j=$$((gl_j + 1)); done; \
+	    printf '%s: make %s waits for a leg to end (this gate'"'"'s slot, %s MiB, holds %s at HEAVY_LEG_MEMORY %s MiB each; running: %s)\n' '$(subst ','\'',make check in $(CURDIR))' "$$1" "$$gl_m" "$$gl_k" "$$FLEET_HEAVY_LEG" "$$gl_h" >&2; fi; \
+	  sleep 1; done; }; \
+	gate_key() { s=$$(git -c core.fsmonitor=false status --porcelain --untracked-files=all 2>/dev/null 8<&- 9<&-) && [ -z "$$s" ] && t=$$(git rev-parse -q --verify 'HEAD^{tree}' 2>/dev/null) && c=$$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) && k=$$({ printf '%s\n' "$$t" '$(subst ','\'',$(CHECK_LEGS))' 'OS_UPGRADE_DATE=$(subst ','\'',$(OS_UPGRADE_DATE))' 'BUILD_ARGS=$(subst ','\'',$(gate_build_args))'; $(if $(strip $(gate_images)),docker image inspect --format '{{.Id}}' -- $(foreach i,$(gate_images),'$(subst ','\'',$(i))') 2>&1 < /dev/null || :;) cat -- $(foreach f,$(MAKEFILE_LIST),'$(subst ','\'',$(f))'); } | git hash-object --stdin) && printf '%s/luxarch-gate/%s\n' "$$c" "$$k"; }; \
+	R=; case '$(filter-out -%,$(firstword $(MAKEFLAGS)))' in *n*) ;; *) R=$$(gate_key) || R=;; esac; \
+	i=0; for leg in $(CHECK_LEGS); do \
+	  i=$$((i + 1)); n=$$(printf '%s' "$$leg" | tr -c 'A-Za-z0-9_.-' '_'); \
+	  if [ -n "$$R" ] && [ "$$leg" != audit ] && [ "$$leg" != gitleaks ] && [ -n "$$(find "$$R/$$n" -mmin -1440 2>/dev/null)" ]; then slots="$$slots -"; continue; fi; \
+	  hv=; if [ -n "$$gl_k" ]; then case ' $(strip $(CHECK_HEAVY_LEGS)) ' in (*" $$leg "*) hv=1; wait $$pids 2>/dev/null || :;; esac; fi; \
+	  [ -n "$$hv" ] || [ -z "$$gl_k" ] || gl_place "$$leg"; \
+	  ( [ -z "$$hv" ] || FLEET_HEAVY_LEG=$$gl_m; started=$$(date +%s); rc=0; $(MAKE) --no-print-directory "$$leg" > "$$D/$$i.log" 2>&1 < /dev/null || rc=$$?; [ -z "$$gl_k" ] || [ -n "$$hv" ] || rm -f "$$D/leg.$$gl_j.who"; printf '%s %s\n' "$$rc" "$$(($$(date +%s) - started))" > "$$D/$$i.rc" ) & pids="$$pids $$!"; slots="$$slots $$!"; \
+	  [ -z "$$hv" ] || wait "$$!" 2>/dev/null || :; \
+	  [ -n "$$hv" ] || [ -z "$$gl_k" ] || exec 8<&-; \
 	done; \
+	set -- $$slots; failed=; passed=; reused=; i=0; for leg in $(CHECK_LEGS); do \
+	  i=$$((i + 1)); n=$$(printf '%s' "$$leg" | tr -c 'A-Za-z0-9_.-' '_'); p=$$1; shift; \
+	  printf '\n── make %s\n' "$$leg"; \
+	  if [ "$$p" = - ]; then reused="$$reused $$leg"; printf '── make %s: passed on this tree at %s, not run again\n' "$$leg" "$$(date -r "$$R/$$n" '+%F %T' 2>/dev/null || echo 'an earlier run')"; continue; fi; \
+	  wait "$$p" 2>/dev/null || :; rc=; secs=; [ ! -f "$$D/$$i.rc" ] || read -r rc secs < "$$D/$$i.rc"; \
+	  cat "$$D/$$i.log" 2>/dev/null || :; \
+	  if [ "$$rc" != 0 ]; then failed="$$failed $$leg"; elif [ "$$leg" != audit ] && [ "$$leg" != gitleaks ]; then passed="$$passed $$n"; fi; \
+	  printf '── make %s: %ss\n' "$$leg" "$${secs:-?}"; \
+	done; pids=; \
+	if [ -n "$$R" ] && [ -n "$$passed" ] && [ "$$(gate_key)" = "$$R" ] && mkdir -p "$$R"; then for n in $$passed; do : > "$$R/$$n"; done; fi; \
+	if [ -n "$$R" ]; then for d in "$${R%/*}"/*/; do [ ! -d "$$d" ] || [ -n "$$(find "$$d" -type f -mmin -1440 2>/dev/null)" ] || find "$$d" -depth -delete 2>/dev/null || :; done; fi; \
 	if [ -n "$$failed" ]; then printf '\n✗ make check FAILED:%s (every leg ran; each one is above)\n' "$$failed"; exit 1; fi; \
 	case '$(filter-out -%,$(firstword $(MAKEFLAGS)))' in *n*) printf '\nmake -n: the legs above were printed, not run, so make check gives no verdict\n'; exit 1;; esac; \
-	printf '\n✓ make check: every leg passed (%s)\n' '$(CHECK_LEGS)'
+	printf '\n✓ make check: every leg passed (%s)%s\n' '$(CHECK_LEGS)' "$${reused:+, on an earlier run on this tree:$$reused}"
 
 # FLEET-ONBOARDING-STANDARD §5: proves the repo is ONBOARDED (all three guards wired and
 # honest, privacy wired, history clean). It never judges red/green: that is `check`, so a
@@ -481,7 +691,7 @@ test: ## pytest against the INSTALLED package (canonical config), then the cover
 # Both targets fire on their own via the committed git hooks in hooks/ (core.hooksPath,
 # installed by `luxlint --emit-hooks | sh`): pre-commit runs gitleaks-staged, pre-push runs
 # gitleaks. That is the belt; `make check` is the braces.
-# luxarch:gitleaks asset v26 - DO NOT edit this marker line; it is how repo.emitted_assets_current knows your copy is current. Re-emit with `luxarch --emit gitleaks`.
+# luxarch:gitleaks asset v28 - DO NOT edit this marker line; it is how repo.emitted_assets_current knows your copy is current. Re-emit with `luxarch --emit gitleaks`.
 # ── The privacy gate: EVERY surface a commit publishes ──────────────────────────────────────────
 # Emitted by `luxarch --emit gitleaks`. Drop in verbatim.
 #
@@ -527,6 +737,9 @@ $(if $(filter 3.%,$(MAKE_VERSION)),$(error REFUSING: GNU make $(MAKE_VERSION) is
 # The identity pass refuses one from the environment or the command line, where a value left in
 # the shell (`GIT_IDENTITY_OK=.`) would match every author and pass any identity. It is never
 # exported, so a bare `export` in the makefile does not hand it to a sub-make as such a value.
+# v27: an allowance other than this default is honoured only while every makefile make reads is a
+# file this repository commits, unchanged from HEAD (its content compared): an untracked, edited,
+# other-repository or space-named makefile refuses it, whatever that makefile holds.
 GIT_IDENTITY_OK ?= <214140984\+luxardolabs@users\.noreply\.github\.com>$$|<noreply@github\.com>$$
 unexport GIT_IDENTITY_OK
 
@@ -576,15 +789,22 @@ override GITLEAKS_IMAGE = $(if $(findstring /,$(LUXLINT)),$(dir $(LUXLINT)),zric
 # lower one makes git treat every file as binary and print no patch. `diff.relative=false`: a relative
 # diff drops every path outside the directory git runs in. `log.follow=false`: the binary pass reads
 # one path per `git log`, which `log.follow` turns into following a rename to another file.
-override GITLEAKS_GIT_CONFIG := GIT_CONFIG_COUNT=5 GIT_CONFIG_KEY_0=core.useReplaceRefs GIT_CONFIG_VALUE_0=false GIT_CONFIG_KEY_1=i18n.logOutputEncoding GIT_CONFIG_VALUE_1=UTF-8 GIT_CONFIG_KEY_2=core.bigFileThreshold GIT_CONFIG_VALUE_2=512m GIT_CONFIG_KEY_3=diff.relative GIT_CONFIG_VALUE_3=false GIT_CONFIG_KEY_4=log.follow GIT_CONFIG_VALUE_4=false
+# `core.fsmonitor=false`: a repository's `true` (or a hook) has the passes' `git ls-files` and
+# `git status` start an fsmonitor daemon, which inherits a gate's open slot and leg locks and holds
+# them for as long as it lives.
+override GITLEAKS_GIT_CONFIG := GIT_CONFIG_COUNT=6 GIT_CONFIG_KEY_0=core.useReplaceRefs GIT_CONFIG_VALUE_0=false GIT_CONFIG_KEY_1=i18n.logOutputEncoding GIT_CONFIG_VALUE_1=UTF-8 GIT_CONFIG_KEY_2=core.bigFileThreshold GIT_CONFIG_VALUE_2=512m GIT_CONFIG_KEY_3=diff.relative GIT_CONFIG_VALUE_3=false GIT_CONFIG_KEY_4=log.follow GIT_CONFIG_VALUE_4=false GIT_CONFIG_KEY_5=core.fsmonitor GIT_CONFIG_VALUE_5=false
 override GITLEAKS_HISTORY_ENV := unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_GRAFT_FILE GIT_NAMESPACE GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_CEILING_DIRECTORIES GIT_DISCOVERY_ACROSS_FILESYSTEM; export $(GITLEAKS_GIT_CONFIG);
-.PHONY: gitleaks gitleaks-staged gitleaks-commit-msg
+.PHONY: gitleaks gitleaks-push gitleaks-staged gitleaks-commit-msg
 # make's own flags are what MAKEFLAGS holds before ` -- `: a variable's value after it can read like a flag.
+# Every container a scan runs is capped from the guard-run block (v14): at a gate leg's share of the
+# gate's slot inside `make check`, else at HEAVY_MEMORY. The scan runs one container at a time.
+# A makefile without the guard-run block has no caps to read, and its containers run uncapped.
+override gitleaks_caps = $(if $(value guard_caps),$(guard_caps))
 override gitleaks_space := $(subst x,,x x)
 override gitleaks_flags = $(subst :SP:, ,$(firstword $(subst :CUT:, ,$(subst $(gitleaks_space),:SP:,$(subst $(gitleaks_space)--$(gitleaks_space),:CUT:,x $(MAKEFLAGS))))))
 override gitleaks_refusals = $(foreach v,MAKEFLAGS GNUMAKEFLAGS,$(if $(filter command,$(origin $(v))),$(error REFUSING: $(v) is given as a command-line variable, so the scan would run under flags it never saw: pass make's flags as flags)))$(if $(or $(findstring i,$(filter-out -%,$(firstword $(MAKEFLAGS)))),$(findstring t,$(filter-out -%,$(firstword $(MAKEFLAGS))))),$(error REFUSING: make -i or -t would let a finding pass: run the scan without it))$(if $(filter --eval=% -I% --include-dir%,$(gitleaks_flags)),$(error REFUSING: --eval or -I adds makefile text from outside, which could set the identity allowance: run the scan without it))$(if $(strip $(MAKEFILES)),$(error REFUSING: MAKEFILES ($(MAKEFILES)) reads other makefiles before this one: unset it))$(foreach v,SHELL .SHELLFLAGS,$(if $(filter environment% command,$(origin $(v))),$(error REFUSING: $(v) comes from the $(origin $(v)), so the scan would run in another shell)))$(if $(filter environment% command,$(origin MAKEFILE_LIST)),$(error REFUSING: MAKEFILE_LIST comes from the $(origin MAKEFILE_LIST), so the identity pass would read other makefiles: unset it))$(if $(findstring n,$(filter-out -% %=%,$(firstword $(MAKEFLAGS)))),,$(if $(filter command,$(origin CURDIR)),$(error REFUSING: CURDIR is on the command line, so the scan would read another repository's history and report it as this one's: use make -C <dir>)))$(if $(filter 0,$(MAKELEVEL)),$(foreach v,LUXLINT LUXLINT_IMAGE,$(if $(filter environment% command,$(origin $(v))),$(error REFUSING: $(v) comes from the $(origin $(v)), so the caller chose the image that decides this scan: set it in the makefile or Makefile.local))))
 override gitleaks_no_waiver = if [ -e "$$D/t/.gitleaksignore" ]; then mv "$$D/t/.gitleaksignore" "$$(mktemp -d "$$D/t/gitleaksignore.XXXXXXXX")/"; fi;
-unexport gitleaks_refusals gitleaks_no_waiver gitleaks_flags gitleaks_space
+unexport gitleaks_refusals gitleaks_no_waiver gitleaks_flags gitleaks_space gitleaks_caps
 # The builds this makefile's image block declares, one `<context><TAB><Dockerfile>` line each, for
 # the working-tree pass: each image of IMAGES (or the one image) by the build core's `img_context` and
 # `img_dockerfile`, the mirror when MIRROR_VERSION is set, and each `--build-context <name>=<dir>` in
@@ -974,14 +1194,29 @@ unexport gitleaks_stage_py
 # tag object, the tags a tag points at included (a tag of a tag shows `for-each-ref` only its outer
 # tagger and message). The identity and message passes both read this list. `$$X` names the list file
 # and `$$N` the run's nonce; each git call writes a file, so a failing one stops the pass (`set -e`).
-override gitleaks_objects = git rev-list --branches --tags HEAD > "$$X"; \
-  git for-each-ref refs/heads refs/tags --format='%(objecttype) %(objectname)' > "$$X.r"; \
+override gitleaks_objects = git rev-list --branches --tags --glob='refs/notes/*' HEAD > "$$X"; \
+  git for-each-ref refs/heads refs/tags refs/notes --format='%(objecttype) %(objectname)' > "$$X.r"; \
   LC_ALL=C sed -n 's/^tag //p' "$$X.r" > "$$X.n"; LC_ALL=C sort -u "$$X.n" > "$$X.t"; \
   while [ -s "$$X.t" ]; do cat "$$X.t" >> "$$X"; \
     git cat-file --batch="$$N %(objectname) %(objecttype)" < "$$X.t" > "$$X.r"; LC_ALL=C tr -d '\000' < "$$X.r" > "$$X.c"; \
     LC_ALL=C awk -v n="$$N" -v mode=nested "$$GITLEAKS_OBJECTS_AWK" "$$X.c" > "$$X.n"; LC_ALL=C sort -u "$$X.n" > "$$X.t"; \
   done; \
   git cat-file --batch="$$N %(objectname) %(objecttype)" < "$$X" > "$$X.r"; LC_ALL=C tr -d '\000' < "$$X.r" > "$$X.c";
+# v28: `gitleaks-push` reads the range its first recipe line wrote, in a directory of the git dir
+# named for the make process that runs the recipe (each line's shell has it as its parent), so every
+# pass of one run reads the same range and two runs never share one.
+override gitleaks_push_dir = P="$$(git rev-parse --absolute-git-dir)/luxarch-gitleaks-push.$$PPID";
+override gitleaks_push_load = $(gitleaks_push_dir) [ -f "$$P/tips" ] || { echo "REFUSING: no pushed range was read (the first step of gitleaks-push writes it), so nothing says what this push publishes."; exit 1; }; T=$$(cat "$$P/tips"); [ -n "$$T" ] || exit 0; RV=$$(echo $$T --not $$(cat "$$P/not"));
+# The objects one push publishes, read raw: each pushed commit and each pushed tag object (the tags a
+# tag points at included), walked as `gitleaks_objects` walks the whole history's.
+override gitleaks_push_objects = git rev-list $$RV > "$$X"; cat "$$P/tags" > "$$X.r"; \
+  LC_ALL=C sed -n 's/^tag //p' "$$X.r" > "$$X.n"; LC_ALL=C sort -u "$$X.n" > "$$X.t"; \
+  while [ -s "$$X.t" ]; do cat "$$X.t" >> "$$X"; \
+    git cat-file --batch="$$N %(objectname) %(objecttype)" < "$$X.t" > "$$X.r"; LC_ALL=C tr -d '\000' < "$$X.r" > "$$X.c"; \
+    LC_ALL=C awk -v n="$$N" -v mode=nested "$$GITLEAKS_OBJECTS_AWK" "$$X.c" > "$$X.n"; LC_ALL=C sort -u "$$X.n" > "$$X.t"; \
+  done; \
+  git cat-file --batch="$$N %(objectname) %(objecttype)" < "$$X" > "$$X.r"; LC_ALL=C tr -d '\000' < "$$X.r" > "$$X.c";
+unexport gitleaks_push_dir gitleaks_push_load gitleaks_push_objects
 
 # Reads the raw objects `git cat-file --batch` prints, each after a `<nonce> <sha> <type>` line, and
 # reads every header line a commit or tag carries, continuation lines included:
@@ -1033,7 +1268,18 @@ function num(p, w,   v, k) {
   for (k = 0; k < w; k++) v = v * 256 + BY[p + k]
   return v
 }
+# v27: a header git writes is skipped only when its value has the shape git writes there (an object
+# id, a type word, an encoding name, a tag name with no `@`); any other header is judged, its name
+# and value together, so `encoding <an address>` and a header named by an address are identities.
+function shaped(hn, hv) {
+  if (hn == "tree" || hn == "parent" || hn == "object") return hv ~ /^[0-9a-f]+$/ && (length(hv) == 40 || length(hv) == 64)
+  if (hn == "type") return hv ~ /^(commit|tree|blob|tag)$/
+  if (hn == "encoding") return hv ~ /^[A-Za-z0-9._:+-]+$/
+  if (hn == "tag") return hv !~ /@/
+  return 0
+}
 function out(s, where) {
+  if (QUIET) return
   gsub(/[\t\n\r]/, " ", s)
   print s "\t" where
 }
@@ -1044,15 +1290,42 @@ function emit(s, where) {
 function unreadable(where) {
   out("a signature this pass cannot read <?>", where)
 }
-function runs(p, e, where,   i, r) {
-  r = ""
-  for (i = p; i <= e + 1; i++) {
-    if (i <= e && BY[i] >= 32 && BY[i] <= 126) { r = r sprintf("%c", BY[i]); continue }
-    while (match(r, /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+([.][A-Za-z0-9-]+)*[.][A-Za-z][A-Za-z]+/)) {
-      out("signer <" substr(r, RSTART, RLENGTH) ">", where); r = (RSTART + RLENGTH <= length(r)) ? substr(r, RSTART + RLENGTH) : ""
+# v27: an X.509 signature (CMS) is read as DER, by tag and length (indefinite lengths too): every
+# IA5, UTF8, Printable, Teletex, Visible and BMP string, and every email and URI name, holding an `@`
+# is an identity; an OCTET STRING that is itself DER is read too. DER it cannot read is unreadable.
+# Read as printable runs, the length byte before an emailAddress joined the address.
+function bmp(p, e,   s, i) {
+  if ((e - p + 1) % 2) return "?"
+  s = ""
+  for (i = p; i < e; i += 2) s = s ((BY[i] == 0 && BY[i + 1] >= 32 && BY[i + 1] <= 126) ? sprintf("%c", BY[i + 1]) : "?")
+  return s
+}
+function der(p, e, where, indef,   t, l1, n, len, k, s, q) {
+  while (p <= e) {
+    if (indef && p + 1 <= e && BY[p] == 0 && BY[p + 1] == 0) return p + 2
+    t = BY[p++]
+    if (t % 32 == 31 || p > e) return -1
+    l1 = BY[p++]
+    if (l1 < 128) len = l1
+    else if (l1 == 128) len = -1
+    else { n = l1 - 128; if (n > 4 || p + n - 1 > e) return -1; len = 0; for (k = 0; k < n; k++) len = len * 256 + BY[p + k]; p += n }
+    if (len < 0) {
+      if (int(t / 32) % 2 == 0) return -1
+      p = der(p, e, where, 1)
+      if (p < 0) return -1
+      continue
     }
-    r = ""
+    if (p + len - 1 > e) return -1
+    if (int(t / 32) % 2 == 1) { if (len > 0 && der(p, p + len - 1, where, 0) < 0) return -1 }
+    else if (t == 30) { s = bmp(p, p + len - 1); if (s ~ /@/) emit(s, where) }
+    else if (t == 12 || t == 19 || t == 20 || t == 22 || t == 26 || t == 129 || t == 134) { s = str(p, p + len - 1); if (s ~ /@/) emit(s, where) }
+    else if (t == 4 && len > 1 && BY[p] == 48) {
+      q = QUIET; QUIET = 1; k = der(p, p + len - 1, where, 0); QUIET = q
+      if (k == p + len) der(p, p + len - 1, where, 0)
+    }
+    p += len
   }
+  return indef ? -1 : p
 }
 function subs(p, e, where,   l1, len, t, nl, vl) {
   while (p <= e) {
@@ -1127,6 +1400,79 @@ function sshstrings(p, e, where,   len, s) {
   }
   return 1
 }
+# v27: an SSH certificate (PROTOCOL.certkeys), field by field: its key id and principals are judged as
+# identities, and its key type and extension names (`…@openssh.com`) are not. Read as printable runs,
+# the key type `ssh-ed25519-cert-v01@openssh.com` was an address, so every certificate was refused.
+function sshfield(p, e,   len) {
+  if (p + 3 > e) return -1
+  len = num(p, 4)
+  return (p + 3 + len > e) ? -1 : p + 4 + len
+}
+function sshprincipals(p, e, where,   len, s) {
+  while (p <= e) {
+    if (p + 3 > e) return 0
+    len = num(p, 4); p += 4
+    if (p + len - 1 > e) return 0
+    s = str(p, p + len - 1)
+    if (s ~ /@/) emit(s, where)
+    p += len
+  }
+  return 1
+}
+# (name, data) pairs; data is empty or a string holding the value. A name is a name, never an
+# identity (GitHub's SSH CA names an extension `login@github.com`); a value holding an `@` is judged.
+function sshopts(p, e, where,   len, s) {
+  while (p <= e) {
+    if (p + 3 > e) return 0
+    len = num(p, 4); p += 4; if (p + len - 1 > e) return 0
+    p += len
+    if (p + 3 > e) return 0
+    len = num(p, 4); p += 4; if (p + len - 1 > e) return 0
+    if (len >= 4 && num(p, 4) == len - 4) s = str(p + 4, p + len - 1)
+    else s = str(p, p + len - 1)
+    if (s ~ /@/) emit(s, where)
+    p += len
+  }
+  return 1
+}
+function sshkey(p, e, where,   len, t, q0, q1, s) {
+  if (!sshstrings(p, e, where)) return 0
+  len = num(p, 4); t = str(p + 4, p + 3 + len)
+  if (t !~ /^sk-/) return 1
+  while (p <= e) { len = num(p, 4); q0 = p + 4; q1 = p + 3 + len; p = q1 + 1 }
+  s = str(q0, q1); if (s ~ /@/) emit(s, where)
+  return 1
+}
+function sshcert(p, e, where,   len, t, n, k, q, q0) {
+  if (p + 3 > e) return 0
+  len = num(p, 4); if (p + 3 + len > e) return 0
+  t = str(p + 4, p + 3 + len); p += 4 + len
+  if (t ~ /^ssh-ed25519-cert/) n = 2
+  else if (t ~ /^sk-ssh-ed25519-cert/) n = 3
+  else if (t ~ /^ecdsa-sha2-[a-z0-9]+-cert/ || t ~ /^ssh-rsa-cert/) n = 3
+  else if (t ~ /^sk-ecdsa-sha2-[a-z0-9]+-cert/) n = 4
+  else if (t ~ /^ssh-dss-cert/) n = 5
+  else return 0
+  for (k = 1; k <= n; k++) {
+    q0 = p; p = sshfield(p, e); if (p < 0) return 0
+    if (k == n && t ~ /^sk-/) { q = str(q0 + 4, p - 1); if (q ~ /@/) emit(q, where) }
+  }
+  p += 12
+  if (p + 3 > e) return 0
+  len = num(p, 4); p += 4; if (p + len - 1 > e) return 0
+  if (len > 0) { q = str(p, p + len - 1); if (q ~ /@/) emit(q, where) }
+  p += len
+  if (p + 3 > e) return 0
+  len = num(p, 4); p += 4; if (p + len - 1 > e || !sshprincipals(p, p + len - 1, where)) return 0
+  p += len + 16
+  for (k = 1; k <= 2; k++) {
+    if (p + 3 > e) return 0
+    len = num(p, 4); p += 4; if (p + len - 1 > e || !sshopts(p, p + len - 1, where)) return 0
+    p += len
+  }
+  for (k = 1; k <= 3; k++) { p = sshfield(p, e); if (p < 0) return 0 }
+  return p == e + 1
+}
 function ssh(e, where,   p, i, len) {
   if (e < 10 || str(1, 6) != "SSHSIG") return 0
   p = 11
@@ -1135,28 +1481,39 @@ function ssh(e, where,   p, i, len) {
     len = num(p, 4); p += 4
     if (p + len - 1 > e) return 0
     if (i == 1) {
-      if (len >= 4 && num(p, 4) <= len - 4 && str(p + 4, p + 3 + num(p, 4)) ~ /-cert-/) runs(p, p + len - 1, where)
-      else if (!sshstrings(p, p + len - 1, where)) return 0
+      if (len >= 4 && num(p, 4) <= len - 4 && str(p + 4, p + 3 + num(p, 4)) ~ /-cert-/) { if (!sshcert(p, p + len - 1, where)) return 0 }
+      else if (!sshkey(p, p + len - 1, where)) return 0
     } else if (i < 5 && str(p, p + len - 1) ~ /@/) emit(str(p, p + len - 1), where)
     p += len
   }
   return p == e + 1
 }
-function armor(text, where, required,   L, nl, i, ty, body, found, ok, nb, hv) {
+# v27: each line is read as git reads it, a trailing `\r` and spaces dropped and a BEGIN line matched by
+# its prefix; a line after the checksum (`=…`) or after base64 padding makes it unreadable; in a `gpgsig` value (`required`) a line outside an armor block is judged too, and one
+# with no `@` makes the signature unreadable: the value is armor blocks and nothing else. Before a
+# tag's signature is its message, which the message pass reads.
+function armor(text, where, required,   L, nl, i, k, ty, body, found, ok, nb, hv, tail, bad) {
   nl = split(text, L, "\n"); found = 0
+  for (k = 1; k <= nl; k++) sub(/[ \t\r]+$/, "", L[k])
   for (i = 1; i <= nl; i++) {
-    if (L[i] !~ /^-----BEGIN (PGP SIGNATURE|PGP MESSAGE|SSH SIGNATURE|SIGNED MESSAGE)-----$/) continue
-    ty = substr(L[i], 12, length(L[i]) - 16); body = ""; ok = 0; found++
+    if (!match(L[i], /^-----BEGIN (PGP SIGNATURE|PGP MESSAGE|SSH SIGNATURE|SIGNED MESSAGE)-----/)) {
+      if (required && L[i] ~ /@/) emit(L[i], where)
+      else if (required && L[i] != "") unreadable(where)
+      continue
+    }
+    ty = substr(L[i], 12, RLENGTH - 16); body = ""; ok = 0; found++; tail = 0; bad = 0
     for (i++; i <= nl; i++) {
-      if (L[i] == "-----END " ty "-----") { ok = 1; break }
-      if (L[i] ~ "^[A-Za-z0-9+/=]+$") body = body L[i] "\n"
+      if (index(L[i], "-----END " ty "-----") == 1) { ok = 1; break }
+      if (L[i] ~ /^=/) { if (tail == 2) bad = 1; tail = 2 }
+      else if (tail && L[i] != "") bad = 1
+      else if (L[i] ~ "^[A-Za-z0-9+/=]+$") { body = body L[i] "\n"; if (L[i] ~ /=/) tail = 1 }
       else if (L[i] ~ /@/) { hv = L[i]; sub(/^[^:]*:[ ]*/, "", hv); emit(hv, where) }
     }
-    nb = ok ? decode(body) : -1
+    nb = (ok && !bad) ? decode(body) : -1
     if (nb <= 0) { unreadable(where); continue }
     if (ty ~ /^PGP/) ok = pgp(1, nb, where)
     else if (ty == "SSH SIGNATURE") ok = ssh(nb, where)
-    else runs(1, nb, where)
+    else ok = (der(1, nb, where, 0) == nb + 1)
     if (!ok) unreadable(where)
   }
   if (required && !found) unreadable(where)
@@ -1177,7 +1534,7 @@ function object(text, otyp, osha, where, name, top,   L, nl, i, hn, hv, sp, body
       sub(/ [0-9]+ [-+][0-9][0-9][0-9][0-9]$/, "", hv); out(hv, where)
     } else if (hn == "gpgsig" || hn == "gpgsig-sha256") {
       armor(hv, "the signature of " where, 1)
-    } else if (hn !~ /^(tree|parent|object|type|tag|encoding)$/ && hv ~ /@/) {
+    } else if ((hn " " hv) ~ /@/ && !shaped(hn, hv)) {
       out(hn " <" hv ">", where)
     }
   }
@@ -1235,8 +1592,8 @@ gitleaks: ## secret scan over FULL HISTORY, what an image build sends, + the com
 	G=$$(git -C '$(subst ','\'',$(CURDIR))' rev-parse --path-format=absolute --git-common-dir); \
 	A=$$(git -C '$(subst ','\'',$(CURDIR))' rev-parse --absolute-git-dir); \
 	n=$$(git -C '$(subst ','\'',$(CURDIR))' rev-list --count --all); \
-	docker run --rm -v '$(subst ','\'',$(CURDIR))':/repo $(LUXLINT) --emit-config gitleaks > "$$C"; \
-	rc=0; docker run --rm -e GIT_NO_REPLACE_OBJECTS=1 $(foreach kv,$(GITLEAKS_GIT_CONFIG),-e $(kv)) -e GIT_DIR="$$A" -e GIT_WORK_TREE=/scan -v "$$G":"$$G":ro -v "$$C":/gl.toml:ro -v "$$E":/scan:ro -w /scan \
+	docker run --rm $(gitleaks_caps) -v '$(subst ','\'',$(CURDIR))':/repo $(LUXLINT) --emit-config gitleaks > "$$C"; \
+	rc=0; docker run --rm $(gitleaks_caps) -e GIT_NO_REPLACE_OBJECTS=1 $(foreach kv,$(GITLEAKS_GIT_CONFIG),-e $(kv)) -e GIT_DIR="$$A" -e GIT_WORK_TREE=/scan -v "$$G":"$$G":ro -v "$$C":/gl.toml:ro -v "$$E":/scan:ro -w /scan \
 	  $(GITLEAKS_IMAGE) git /scan -c /gl.toml --redact -v --ignore-gitleaks-allow --gitleaks-ignore-path /scan \
 	  --log-opts='--all --full-history --root --diff-merges=first-parent --no-textconv --no-ext-diff --no-color --pretty=medium --date=default --no-abbrev-commit' > "$$O" 2>&1 || rc=$$?; \
 	cat "$$O"; [ "$$rc" -eq 0 ] || exit "$$rc"; \
@@ -1254,7 +1611,7 @@ gitleaks: ## secret scan over FULL HISTORY, what an image build sends, + the com
 	@# them, so a `.gitattributes` in the checkout (committed or not) calls no file text here that the
 	@# scan saw no patch for.
 	@set -e; $(GITLEAKS_HISTORY_ENV) C=$$(mktemp); D=$$(mktemp -d); trap 'trap "" HUP INT TERM; rm -rf "$$C" "$$D"' EXIT; trap 'trap "" HUP INT TERM; exit 1' HUP INT TERM; \
-	docker run --rm -v '$(subst ','\'',$(CURDIR))':/repo $(LUXLINT) --emit-config gitleaks > "$$C"; \
+	docker run --rm $(gitleaks_caps) -v '$(subst ','\'',$(CURDIR))':/repo $(LUXLINT) --emit-config gitleaks > "$$C"; \
 	mkdir "$$D/t" "$$D/none"; \
 	git log --branches --tags HEAD --format= --name-only -z --root --diff-merges=first-parent > "$$D/names"; \
 	nl=$$(LC_ALL=C tr -cd '\n' < "$$D/names" | wc -c); \
@@ -1273,7 +1630,7 @@ gitleaks: ## secret scan over FULL HISTORY, what an image build sends, + the com
 	    LC_ALL=C grep -a '^+' "$$D/p" | LC_ALL=C tr -d '\000' > "$$D/t/$$f"; \
 	  done < "$$D/binary"; \
 	  $(gitleaks_no_waiver) \
-	  docker run --rm -v "$$D/t":/scan:ro -w /scan -v "$$D/none":/none:ro -v "$$C":/gl.toml:ro \
+	  docker run --rm $(gitleaks_caps) -v "$$D/t":/scan:ro -w /scan -v "$$D/none":/none:ro -v "$$C":/gl.toml:ro \
 	    $(GITLEAKS_IMAGE) dir . -c /gl.toml --redact -v --ignore-gitleaks-allow \
 	    --gitleaks-ignore-path /none; \
 	fi
@@ -1281,7 +1638,7 @@ gitleaks: ## secret scan over FULL HISTORY, what an image build sends, + the com
 	@# rules and the denylist). One `git log` and one `for-each-ref`, split on a header line carrying a
 	@# per-run nonce, so a message cannot forge a header and steer its own lines out of the scan.
 	@set -e; $(GITLEAKS_HISTORY_ENV) C=$$(mktemp); D=$$(mktemp -d); trap 'trap "" HUP INT TERM; rm -rf "$$C" "$$D"' EXIT; trap 'trap "" HUP INT TERM; exit 1' HUP INT TERM; \
-	docker run --rm -v '$(subst ','\'',$(CURDIR))':/repo $(LUXLINT) --emit-config gitleaks > "$$C"; \
+	docker run --rm $(gitleaks_caps) -v '$(subst ','\'',$(CURDIR))':/repo $(LUXLINT) --emit-config gitleaks > "$$C"; \
 	N=$$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n'); [ $${#N} -eq 32 ]; \
 	mkdir -p "$$D/t/commit-message" "$$D/t/tag-message" "$$D/t/mergetag-message" "$$D/none"; \
 	git log --branches --tags HEAD --format="$$N commit-message/%H%n%B" > "$$D/raw"; \
@@ -1290,7 +1647,7 @@ gitleaks: ## secret scan over FULL HISTORY, what an image build sends, + the com
 	LC_ALL=C awk -v n="$$N" -v d="$$D/t" \
 	  '$$1 == n && NF == 2 { if (f != "") close(f); f = d "/" $$2; printf "" > f; next } \
 	   f != "" { print > f }' "$$D/msgs"; \
-	docker run --rm -v "$$D/t":/scan:ro -w /scan -v "$$D/none":/none:ro -v "$$C":/gl.toml:ro \
+	docker run --rm $(gitleaks_caps) -v "$$D/t":/scan:ro -w /scan -v "$$D/none":/none:ro -v "$$C":/gl.toml:ro \
 	  $(GITLEAKS_IMAGE) dir . -c /gl.toml --redact -v --ignore-gitleaks-allow \
 	  --gitleaks-ignore-path /none || { \
 	  echo "REFUSING: a commit or tag MESSAGE carries a finding (the File above names it:"; \
@@ -1303,12 +1660,12 @@ gitleaks: ## secret scan over FULL HISTORY, what an image build sends, + the com
 	@# branch and tag NAME. A path is not a patch line, so `gitleaks git` never read one, and a file or
 	@# a branch named for an internal host passed every gate into a public remote.
 	@set -e; $(GITLEAKS_HISTORY_ENV) C=$$(mktemp); D=$$(mktemp -d); trap 'trap "" HUP INT TERM; rm -rf "$$C" "$$D"' EXIT; trap 'trap "" HUP INT TERM; exit 1' HUP INT TERM; \
-	docker run --rm -v '$(subst ','\'',$(CURDIR))':/repo $(LUXLINT) --emit-config gitleaks > "$$C"; \
+	docker run --rm $(gitleaks_caps) -v '$(subst ','\'',$(CURDIR))':/repo $(LUXLINT) --emit-config gitleaks > "$$C"; \
 	mkdir -p "$$D/t" "$$D/none"; \
 	git -c core.quotePath=false -c color.ui=never log --branches --tags HEAD --format= --name-only \
 	  --root --diff-merges=first-parent > "$$D/names"; LC_ALL=C sort -u < "$$D/names" > "$$D/t/paths"; \
 	git for-each-ref --format='%(refname:short)' refs/heads refs/tags > "$$D/t/ref-names"; \
-	docker run --rm -v "$$D/t":/scan:ro -w /scan -v "$$D/none":/none:ro -v "$$C":/gl.toml:ro \
+	docker run --rm $(gitleaks_caps) -v "$$D/t":/scan:ro -w /scan -v "$$D/none":/none:ro -v "$$C":/gl.toml:ro \
 	  $(GITLEAKS_IMAGE) dir . -c /gl.toml --redact -v --ignore-gitleaks-allow \
 	  --gitleaks-ignore-path /none || { \
 	  echo "REFUSING: a file PATH or a branch/tag NAME carries a finding (File: paths or ref-names above)."; \
@@ -1346,7 +1703,7 @@ gitleaks: ## secret scan over FULL HISTORY, what an image build sends, + the com
 	@# wherever there is a Dockerfile. The host tools it runs (`cut`, `sort -u`, `dirname --`, `find
 	@# -print0`, `tr`, `sed`) are POSIX (`-print0` since POSIX.1-2024), and macOS ships each of them.
 	@set -e; $(GITLEAKS_HISTORY_ENV) unset GIT_INDEX_FILE; C=$$(mktemp); D=$$(mktemp -d); trap 'trap "" HUP INT TERM; rm -rf "$$C" "$$D"' EXIT; trap 'trap "" HUP INT TERM; exit 1' HUP INT TERM; \
-	docker run --rm -v '$(subst ','\'',$(CURDIR))':/repo $(LUXLINT) --emit-config gitleaks > "$$C"; \
+	docker run --rm $(gitleaks_caps) -v '$(subst ','\'',$(CURDIR))':/repo $(LUXLINT) --emit-config gitleaks > "$$C"; \
 	mkdir "$$D/t" "$$D/s" "$$D/none" "$$D/df"; : > "$$D/seen"; : > "$$D/sent"; T=$$(printf '\t'); \
 	W='$(subst ','\'',$(CURDIR))'; A=$$(git -C "$$W" rev-parse --absolute-git-dir); \
 	g() { git -C "$$W" --git-dir="$$A" --work-tree="$$W" -c core.quotePath=false "$$@"; }; \
@@ -1363,13 +1720,13 @@ gitleaks: ## secret scan over FULL HISTORY, what an image build sends, + the com
 	LC_ALL=C tr '\000' '\n' < "$$D/names" \
 	  | { LC_ALL=C grep -E '(^|/)(Dockerfile([._-][^/]+)?|dockerfile|[^/]+[._-][Dd]ockerfile|Containerfile([._-][^/]+)?|[^/]+[.]Containerfile)$$' || true; } \
 	  | { LC_ALL=C grep -v '[.]dockerignore$$' || true; } > "$$D/dockerfiles"; \
-	stage() { docker run --rm --network none -u "$$(id -u):$$(id -g)" -v "$$W":/w:ro -v "$$D":/d --entrypoint python3 $(LUXLINT) -c "$$GITLEAKS_STAGE_PY" "$$1" /w /d; }; \
+	stage() { docker run --rm $(gitleaks_caps) --network none -u "$$(id -u):$$(id -g)" -v "$$W":/w:ro -v "$$D":/d --entrypoint python3 $(LUXLINT) -c "$$GITLEAKS_STAGE_PY" "$$1" /w /d; }; \
 	{ $(gitleaks_declared) :; } > "$$D/builds"; \
 	if [ -s "$$D/dockerfiles" ] || [ -s "$$D/builds" ]; then \
 	  docker buildx version > /dev/null 2>&1 || { echo "REFUSING: this repository has a Dockerfile or declares a build, and docker buildx is not installed, so what an image build sends cannot be staged for the scan: install it."; exit 1; }; \
 	  stage farm; printf 'FROM scratch\nCOPY . /\n' > "$$D/df/Dockerfile"; \
 	  LC_ALL=C cut -f 2 "$$D/builds" | LC_ALL=C sed 's|^\(\./\)*||' > "$$D/used"; \
-	  docker run --rm --network none -v "$$W":/w:ro -v "$$D":/d:ro --entrypoint python3 $(LUXLINT) -c "$$GITLEAKS_STAGE_PY" builds /w /d > "$$D/made" \
+	  docker run --rm $(gitleaks_caps) --network none -v "$$W":/w:ro -v "$$D":/d:ro --entrypoint python3 $(LUXLINT) -c "$$GITLEAKS_STAGE_PY" builds /w /d > "$$D/made" \
 	    || { echo "note: make could not be asked which builds the makefiles run, so each Dockerfile the image block does not declare is read at its own directory."; : > "$$D/made"; }; \
 	  while IFS= read -r f; do \
 	    ! LC_ALL=C grep -qxF -- "$$f" "$$D/used" || continue; \
@@ -1404,7 +1761,7 @@ gitleaks: ## secret scan over FULL HISTORY, what an image build sends, + the com
 	LC_ALL=C sort -u "$$D/sent" > "$$D/n"; mv -f "$$D/n" "$$D/sent"; \
 	[ ! -s "$$D/sent" ] || stage copy; \
 	$(gitleaks_no_waiver) \
-	docker run --rm -v "$$D/t":/scan:ro -w /scan -v "$$D/none":/none:ro -v "$$C":/gl.toml:ro \
+	docker run --rm $(gitleaks_caps) -v "$$D/t":/scan:ro -w /scan -v "$$D/none":/none:ro -v "$$C":/gl.toml:ro \
 	  $(GITLEAKS_IMAGE) dir . -c /gl.toml --redact -v --ignore-gitleaks-allow \
 	  --gitleaks-ignore-path /none || { \
 	  echo "REFUSING: $$what carries a finding (the File above is its path in the repository)."; \
@@ -1415,20 +1772,39 @@ gitleaks: ## secret scan over FULL HISTORY, what an image build sends, + the com
 	@# included), and every address a header or a signature carries. An address in a name field, and an
 	@# identity line holding more than one `<` or `>`, is refused whatever the allowance says: the
 	@# allowance is anchored on the line's end, and git's formats read only the first `<...>`.
+	@# v27: one name holding an address passes, a name that is exactly its own address (`a@corp <a@corp>`,
+	@# byte for byte), and only when the allowance accepts that address: the shape a hosting platform's
+	@# commit tool writes, which discloses nothing the address does not. Any other address in a name
+	@# stays refused, including another allowed address, or the line's own in another case or with
+	@# anything around it.
+	@# v27: a branch, tag or notes NAME holding an `@` is an identity line too (`a ref named <refs/…>`),
+	@# and notes commits (`refs/notes/*`, which a push carries when the remote is set to) are read like
+	@# branches. Remote-tracking refs stay unread, as above.
+	@# v27: every control byte in an identity (a NUL in a decoded signer UID, a CR in a raw header) is
+	@# written as `?` before anything compares the list, and grep reads it as text (`-a`): one NUL made
+	@# GNU grep call the whole list a binary file, print only that, and find no identity at all.
 	@# Walks what THIS repo publishes (branches, tags, HEAD), NOT `--all`: a remote-tracking ref caches the
 	@# remote's state, which during a scrub is by definition the un-rewritten history you are about to
 	@# force-push over — `--all` refused the verified fix, and any `git fetch` re-armed it.
 	@$(if $(filter environment% command,$(origin GIT_IDENTITY_OK)),$(error REFUSING: GIT_IDENTITY_OK comes from the $(origin GIT_IDENTITY_OK), so the caller chose which authors pass the identity pass: set it in the makefile))set -e; $(GITLEAKS_HISTORY_ENV) unset GIT_INDEX_FILE; I="$$(mktemp)"; Y="$$(mktemp -d)"; trap 'trap "" HUP INT TERM; rm -rf "$$I" "$$Y"' EXIT; trap 'trap "" HUP INT TERM; exit 1' HUP INT TERM; \
-	for f in $(foreach f,$(MAKEFILE_LIST),'$(subst ','\'',$(f))'); do \
-	  if ! git -C "$$(dirname "$$f")" --work-tree=. ls-files --error-unmatch -- "$$(basename "$$f")" >/dev/null 2>&1 && ! grep -q "luxarch:gitleaks asset" "$$f" && grep -Eq '^[[:space:]]*((override|export)[[:space:]]+)*GIT_IDENTITY_OK[[:space:]]*[:?+!]*=' "$$f"; then \
-	    echo "REFUSING: $$f sets GIT_IDENTITY_OK and git does not track it, so this machine chose which authors pass the identity pass: set it in the committed makefile."; exit 1; \
-	  fi; \
-	done; \
-	git log --branches --tags HEAD --pretty='%an <%ae>%n%cn <%ce>' > "$$I"; \
+	if [ '$(subst ','\'',$(value GIT_IDENTITY_OK))' != '<214140984\+luxardolabs@users\.noreply\.github\.com>$$$$|<noreply@github\.com>$$$$' ]; then \
+	  top=$$(git rev-parse --show-toplevel) && top=$$(CDPATH= cd -P -- "$$top" && pwd -P) || exit 1; \
+	  rp() { readlink -f -- "$$1" 2>/dev/null || { [ ! -L "$$1" ] && d=$$(CDPATH= cd -P -- "$$(dirname -- "$$1")" 2>/dev/null && pwd -P) && printf '%s/%s\n' "$$d" "$$(basename -- "$$1")"; }; }; \
+	  for f in $(foreach f,$(MAKEFILE_LIST),'$(subst ','\'',$(f))'); do \
+	    r=; [ -f "$$f" ] && r=$$(rp "$$f") || r=; rel=$${r#"$$top"/}; \
+	    if [ -z "$$r" ] || [ "$$rel" = "$$r" ] || ! git -c core.fsmonitor=false -C "$$top" ls-files --error-unmatch -- "$$rel" >/dev/null 2>&1 \
+	      || [ "$$(git -C "$$top" hash-object -- "$$rel" 2>/dev/null)" != "$$(git -C "$$top" rev-parse -q --verify "HEAD:$$rel" 2>/dev/null)" ]; then \
+	      echo "REFUSING: GIT_IDENTITY_OK is not the block's own allowance, and make reads $$f, which is not a file this repository commits, unchanged from HEAD (untracked, edited, in another repository, or named with a space): the allowance is honoured only when every makefile make reads is committed here."; exit 1; \
+	    fi; \
+	  done; \
+	fi; \
+	git log --branches --tags --glob='refs/notes/*' HEAD --pretty='%an <%ae>%n%cn <%ce>' > "$$I"; \
 	git for-each-ref refs/tags --format='%(taggername) %(taggeremail)' | LC_ALL=C sed '/^ *$$/d' >> "$$I"; \
+	git for-each-ref refs/heads refs/tags refs/notes --format='%(refname)' > "$$Y/refs"; LC_ALL=C sed -n 's/^\(.*@.*\)$$/a ref named <\1>/p' "$$Y/refs" >> "$$I"; \
 	N=$$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n'); [ $${#N} -eq 32 ]; X="$$Y/objs"; $(gitleaks_objects) \
-	LC_ALL=C awk -v n="$$N" -v mode=id "$$GITLEAKS_OBJECTS_AWK" "$$X.c" > "$$Y/where"; LC_ALL=C cut -f1 "$$Y/where" >> "$$I"; \
-	bad=$$({ LC_ALL=C grep -vE '$(GIT_IDENTITY_OK)' "$$I" || true; LC_ALL=C grep -E '^[^<]*@[^<]*<' "$$I" || true; LC_ALL=C grep -vE '^[^<>]* <[^<>]*>$$' "$$I" || true; } | LC_ALL=C sort -u); \
+	LC_ALL=C awk -v n="$$N" -v mode=id "$$GITLEAKS_OBJECTS_AWK" "$$X.c" > "$$Y/w0"; LC_ALL=C tr '\000-\010\013-\037\177' '?' < "$$Y/w0" > "$$Y/where"; LC_ALL=C cut -f1 "$$Y/where" >> "$$I"; \
+	LC_ALL=C tr '\000-\011\013-\037\177' '?' < "$$I" > "$$Y/ids"; cat "$$Y/ids" > "$$I"; \
+	bad=$$({ LC_ALL=C grep -avE '$(GIT_IDENTITY_OK)' "$$I" || true; LC_ALL=C awk '/^[^<]*@[^<]*</ { i = index($$0, " <"); if (i > 1 && substr($$0, length($$0)) == ">" && substr($$0, 1, i - 1) == substr($$0, i + 2, length($$0) - i - 2)) next; print }' "$$I" || true; LC_ALL=C grep -avE '^[^<>]* <[^<>]*>$$' "$$I" || true; } | LC_ALL=C sort -u); \
 	if [ -n "$$bad" ]; then \
 	  echo "REFUSING: a non-fleet identity appears in commit or tag METADATA (author/committer/tagger/signer):"; \
 	  echo "$$bad" | LC_ALL=C sed 's/^/    /'; \
@@ -1439,7 +1815,7 @@ gitleaks: ## secret scan over FULL HISTORY, what an image build sends, + the com
 	  echo "gitleaks cannot see this — it scans diffs, not commit headers, so it reported no leaks."; \
 	  echo "An address here is attached to every affected commit forever, not to one line of one file."; \
 	  echo "Scrub per FLEET-ONBOARDING-STANDARD §2: mirror backup -> git filter-repo -> re-verify with"; \
-	  echo "  git log --branches --tags HEAD --pretty='%an <%ae>%n%cn <%ce>' | sort -u"; \
+	  echo "  git log --branches --tags --glob='refs/notes/*' HEAD --pretty='%an <%ae>%n%cn <%ce>' | sort -u"; \
 	  echo "-> ask the OWNER to approve the force-push, then do it yourself. Never force-push unapproved."; \
 	  exit 1; \
 	fi
@@ -1467,7 +1843,7 @@ gitleaks: ## secret scan over FULL HISTORY, what an image build sends, + the com
 gitleaks-staged: ## secret scan of the STAGED changes (run by hooks/pre-commit)
 	+@$(gitleaks_refusals)true
 	@set -e; C=$$(mktemp); D=$$(mktemp -d); trap 'trap "" HUP INT TERM; rm -rf "$$C" "$$D"' EXIT; trap 'trap "" HUP INT TERM; exit 1' HUP INT TERM; \
-	docker run --rm -v '$(subst ','\'',$(CURDIR))':/repo $(LUXLINT) --emit-config gitleaks > "$$C"; \
+	docker run --rm $(gitleaks_caps) -v '$(subst ','\'',$(CURDIR))':/repo $(LUXLINT) --emit-config gitleaks > "$$C"; \
 	mkdir "$$D/t" "$$D/none"; \
 	git -c core.quotePath=false diff --cached --name-only --diff-filter=ACMRT -z > "$$D/names"; \
 	nl=$$(LC_ALL=C tr -cd '\n' < "$$D/names" | wc -c); \
@@ -1480,7 +1856,7 @@ gitleaks-staged: ## secret scan of the STAGED changes (run by hooks/pre-commit)
 	  LC_ALL=C grep -a '^+' "$$D/p" | LC_ALL=C tr -d '\000' > "$$D/t/$$f"; \
 	done; \
 	$(gitleaks_no_waiver) \
-	docker run --rm -v "$$D/t":/scan:ro -w /scan -v "$$D/none":/none:ro -v "$$C":/gl.toml:ro \
+	docker run --rm $(gitleaks_caps) -v "$$D/t":/scan:ro -w /scan -v "$$D/none":/none:ro -v "$$C":/gl.toml:ro \
 	  $(GITLEAKS_IMAGE) dir . -c /gl.toml --redact -v --ignore-gitleaks-allow \
 	  --gitleaks-ignore-path /none
 
@@ -1497,15 +1873,176 @@ gitleaks-commit-msg: ## secret + denylist scan of the commit MESSAGE being writt
 	  exit 1; \
 	fi; \
 	C=$$(mktemp); D=$$(mktemp -d); trap 'trap "" HUP INT TERM; rm -rf "$$C" "$$D"' EXIT; trap 'trap "" HUP INT TERM; exit 1' HUP INT TERM; \
-	docker run --rm -v '$(subst ','\'',$(CURDIR))':/repo $(LUXLINT) --emit-config gitleaks > "$$C"; \
+	docker run --rm $(gitleaks_caps) -v '$(subst ','\'',$(CURDIR))':/repo $(LUXLINT) --emit-config gitleaks > "$$C"; \
 	mkdir -p "$$D/t/commit-message" "$$D/none"; \
 	LC_ALL=C tr -d '\000' < "$$M" > "$$D/t/commit-message/COMMIT_EDITMSG"; \
-	docker run --rm -v "$$D/t":/scan:ro -w /scan -v "$$D/none":/none:ro -v "$$C":/gl.toml:ro \
+	docker run --rm $(gitleaks_caps) -v "$$D/t":/scan:ro -w /scan -v "$$D/none":/none:ro -v "$$C":/gl.toml:ro \
 	  $(GITLEAKS_IMAGE) dir . -c /gl.toml --redact -v --ignore-gitleaks-allow \
 	  --gitleaks-ignore-path /none || { \
 	  echo "REFUSING: this commit's MESSAGE carries a finding. A message is published with the" >&2; \
 	  echo "  commit forever: reword it and commit again. Never --no-verify." >&2; \
 	  exit 1; }
+
+# v28: what ONE push publishes, for the pre-push hook. `gitleaks` reads the whole history (every
+# commit, every tag, every name) and its time grows with the repository: one repository's push spent
+# ten minutes in it, twice per release (the branch and the tag). `gitleaks-push` runs the same passes,
+# content (binary files read as text), messages, paths and names, and identities, over exactly what
+# this push sends: the lines git hands the pre-push hook on stdin (`<local ref> <local sha> <remote
+# ref> <remote sha>`), each commit reachable from a pushed sha and not from a commit the remote holds,
+# and each pushed tag object (the tags it points at included). What the remote holds is read from the
+# URL this push goes to (GITLEAKS_PUSH_URL, the hook's second argument): each ref `git ls-remote` of it
+# lists whose commit is here, and each line's remote sha. Remote-tracking refs are never read: they
+# describe the fetch URL as of the last fetch, so after `git remote set-url`, with a distinct pushurl,
+# or after another clone rewrote the remote, they name commits this remote does not hold. ls-remote
+# never asks for anything: no terminal prompt (GIT_TERMINAL_PROMPT=0), ssh in BatchMode (added to
+# your GIT_SSH_COMMAND or core.sshCommand, which it keeps), and it is given 60 seconds. With no URL,
+# or one ls-remote cannot read in that time without a prompt, nothing says what the remote holds:
+# every pushed ref is scanned with its whole history, and the scan says why.
+# A tag whose commit the remote holds is its tag object alone. A deleted ref publishes nothing. A line
+# that is not git's is refused, never skipped. The working tree is not read: a push sends history.
+# `make check` keeps the full-history `gitleaks`, so a gate still reads everything.
+gitleaks-push: override export GITLEAKS_OBJECTS_AWK = $(value gitleaks_objects_awk)
+gitleaks-push: override export GIT_NO_REPLACE_OBJECTS := 1
+gitleaks-push: ## secret + identity scan of what THIS push publishes (run by hooks/pre-push, with the refs git hands it on stdin)
+	+@$(gitleaks_refusals)true
+	@set -e; $(GITLEAKS_HISTORY_ENV) $(gitleaks_push_dir) \
+	[ "$$(git rev-parse --is-shallow-repository)" = false ] || { echo "REFUSING: this clone is shallow, so a pushed commit's history may not be here to scan: run git fetch --unshallow first."; exit 1; }; \
+	gf=$$(git rev-parse --path-format=absolute --git-path info/grafts); [ ! -e "$$gf" ] || { echo "REFUSING: $$gf rewrites history's parents, so the scan would skip the commits it hides: remove it (git replace --convert-graft-file) first."; exit 1; }; \
+	find "$${P%/*}" -maxdepth 1 -name 'luxarch-gitleaks-push.*' -mmin +60 -exec rm -rf -- {} + 2>/dev/null || :; \
+	rm -rf -- "$$P"; mkdir -m 700 -- "$$P"; : > "$$P/tags"; : > "$$P/refs"; tips=; nots=; \
+	while IFS=' ' read -r lr ls rr rs more; do \
+	  [ -n "$$lr$$ls$$rr$$rs$$more" ] || continue; \
+	  if [ -z "$$rr" ] || [ -n "$$more" ] || ! printf '%s\n%s\n' "$$ls" "$$rs" | LC_ALL=C grep -Eqx '[0-9a-f]{40}|[0-9a-f]{64}' \
+	    || printf '%s\n%s\n' "$$ls" "$$rs" | LC_ALL=C grep -Eqvx '[0-9a-f]{40}|[0-9a-f]{64}'; then \
+	    echo "REFUSING: '$$lr $$ls $$rr $$rs$${more:+ $$more}' is not a line git hands hooks/pre-push (<local ref> <local sha> <remote ref> <remote sha>), so what this push publishes is unknown: make gitleaks-push runs from that hook."; exit 1; \
+	  fi; \
+	  printf '%s\n%s\n' "$$lr" "$$rr" >> "$$P/refs"; \
+	  case "$$rs" in *[!0]*) if git cat-file -e "$$rs^{commit}" 2>/dev/null < /dev/null; then nots="$$nots $$rs"; fi;; esac; \
+	  case "$$ls" in *[!0]*) ;; *) continue;; esac; \
+	  git cat-file -e "$$ls" < /dev/null || { echo "REFUSING: the pushed object $$ls is not in this repository, so it cannot be scanned."; exit 1; }; \
+	  tips="$$tips $$ls"; [ "$$(git cat-file -t "$$ls" < /dev/null)" != tag ] || printf 'tag %s\n' "$$ls" >> "$$P/tags"; \
+	done; \
+	U="$${GITLEAKS_PUSH_URL:-}"; rc=0; \
+	lsr() { if command -v timeout >/dev/null 2>&1; then timeout 60 "$$@"; elif command -v gtimeout >/dev/null 2>&1; then gtimeout 60 "$$@"; elif command -v perl >/dev/null 2>&1; then perl -e 'alarm shift; exec @ARGV or exit 127' 60 "$$@"; else "$$@"; fi; }; \
+	if [ -n "$$U" ]; then sshc=$${GIT_SSH_COMMAND:-$$(git config --get core.sshCommand 2>/dev/null || :)}; \
+	  ( export GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never SSH_ASKPASS_REQUIRE=never; if [ -n "$$sshc" ] || [ -z "$${GIT_SSH:-}" ]; then GIT_SSH_COMMAND="$${sshc:-ssh} -o BatchMode=yes -o ConnectTimeout=20"; export GIT_SSH_COMMAND; fi; lsr git ls-remote -- "$$U" ) > "$$P/held" 2> "$$P/held.err" < /dev/null || rc=$$?; fi; \
+	if [ -n "$$U" ] && [ "$$rc" = 0 ]; then \
+	  LC_ALL=C cut -f1 "$$P/held" | LC_ALL=C sed 's/$$/^{commit}/' | git cat-file --batch-check='%(objectname)' > "$$P/held.c"; \
+	  nots="$$nots $$(LC_ALL=C grep -Ex '[0-9a-f]{40}|[0-9a-f]{64}' "$$P/held.c" | tr '\n' ' ')"; \
+	else \
+	  case "$$rc" in 124|142) why="git ls-remote did not answer within 60s";; *) why="git ls-remote failed (exit $$rc)";; esac; [ -n "$$U" ] || why="the hook passed no GITLEAKS_PUSH_URL"; \
+	  nots=; echo "gitleaks-push: what the push URL holds could not be read ($$why), so every pushed ref is scanned with its whole history"; \
+	  [ -z "$$U" ] || LC_ALL=C sed 's/^/  /' "$$P/held.err"; fi; \
+	printf '%s\n' "$$tips" > "$$P/tips"; printf '%s\n' "$$nots" > "$$P/not"; \
+	n=0; [ -z "$$tips" ] || n=$$(git rev-list --count $$tips --not $$nots); t=$$(LC_ALL=C grep -c . "$$P/tags" || :); \
+	echo "gitleaks-push: this push publishes $$n commit(s) and $$t tag object(s); only they are scanned"
+	@set -e; $(GITLEAKS_HISTORY_ENV) $(gitleaks_push_load) C=$$(mktemp); O=$$(mktemp); E=$$(mktemp -d); trap 'trap "" HUP INT TERM; rm -rf "$$C" "$$O" "$$E"' EXIT; trap 'trap "" HUP INT TERM; exit 1' HUP INT TERM; \
+	[ "$$(git rev-parse --is-shallow-repository)" = false ] || { echo "REFUSING: this clone is shallow, so the scan would read only part of the published history: run git fetch --unshallow first."; exit 1; }; \
+	if [ -n "$$(git config --get extensions.partialClone)" ] || git config --type=bool --get-regexp '^remote\..*\.promisor$$' | grep -q ' true$$'; then \
+	  echo "REFUSING: this is a partial clone, so the scan cannot read the blobs it lacks: clone the repository in full first."; exit 1; fi; \
+	gf=$$(git rev-parse --path-format=absolute --git-path info/grafts); [ ! -e "$$gf" ] || { echo "REFUSING: $$gf rewrites history's parents, so the scan would skip the commits it hides: remove it (git replace --convert-graft-file) first."; exit 1; }; \
+	G=$$(git -C '$(subst ','\'',$(CURDIR))' rev-parse --path-format=absolute --git-common-dir); \
+	A=$$(git -C '$(subst ','\'',$(CURDIR))' rev-parse --absolute-git-dir); \
+	n=$$(git -C '$(subst ','\'',$(CURDIR))' rev-list --count $$RV); \
+	docker run --rm $(gitleaks_caps) -v '$(subst ','\'',$(CURDIR))':/repo $(LUXLINT) --emit-config gitleaks > "$$C"; \
+	rc=0; docker run --rm $(gitleaks_caps) -e GIT_NO_REPLACE_OBJECTS=1 $(foreach kv,$(GITLEAKS_GIT_CONFIG),-e $(kv)) -e GIT_DIR="$$A" -e GIT_WORK_TREE=/scan -v "$$G":"$$G":ro -v "$$C":/gl.toml:ro -v "$$E":/scan:ro -w /scan \
+	  $(GITLEAKS_IMAGE) git /scan -c /gl.toml --redact -v --ignore-gitleaks-allow --gitleaks-ignore-path /scan \
+	  --log-opts="$$RV --full-history --root --diff-merges=first-parent --no-textconv --no-ext-diff --no-color --pretty=medium --date=default --no-abbrev-commit" > "$$O" 2>&1 || rc=$$?; \
+	cat "$$O"; [ "$$rc" -eq 0 ] || exit "$$rc"; \
+	if LC_ALL=C grep -Eq 'stderr is not empty|ERR[^A-Za-z]*\[git\]' "$$O"; then \
+	  echo "REFUSING: git failed partway through the history scan (ERR above), so what it had not read yet was never scanned."; exit 1; \
+	fi; \
+	if [ "$$n" -gt 0 ] && ! grep -Eq '(^|[^0-9])[1-9][0-9]* commits scanned' "$$O"; then \
+	  echo "REFUSING: gitleaks scanned no commit of a history holding $$n: the scan of this push read nothing (above)."; exit 1; \
+	fi
+	@set -e; $(GITLEAKS_HISTORY_ENV) $(gitleaks_push_load) C=$$(mktemp); D=$$(mktemp -d); trap 'trap "" HUP INT TERM; rm -rf "$$C" "$$D"' EXIT; trap 'trap "" HUP INT TERM; exit 1' HUP INT TERM; \
+	docker run --rm $(gitleaks_caps) -v '$(subst ','\'',$(CURDIR))':/repo $(LUXLINT) --emit-config gitleaks > "$$C"; \
+	mkdir "$$D/t" "$$D/none"; \
+	git log $$RV --format= --name-only -z --root --diff-merges=first-parent > "$$D/names"; \
+	nl=$$(LC_ALL=C tr -cd '\n' < "$$D/names" | wc -c); \
+	[ "$$nl" -eq 0 ] || { echo "REFUSING: a path in history holds a newline, which this scan cannot name: rename it."; exit 1; }; \
+	A=$$(git -C '$(subst ','\'',$(CURDIR))' rev-parse --absolute-git-dir); \
+	git -C "$$D/none" --git-dir="$$A" --work-tree="$$D/none" -c color.ui=never log $$RV --format= --numstat -z --no-renames --root \
+	  --diff-merges=first-parent --no-ext-diff --no-textconv > "$$D/numstat"; \
+	T=$$(printf '\t'); LC_ALL=C tr '\000' '\n' < "$$D/numstat" | LC_ALL=C sed -n "s/^-$$T-$$T//p" \
+	  | LC_ALL=C sort -u > "$$D/binary"; \
+	if [ -s "$$D/binary" ]; then \
+	  while IFS= read -r f; do \
+	    mkdir -p "$$D/t/$$(dirname "$$f")"; \
+	    git -c color.ui=never -c diff.noprefix=false --literal-pathspecs log $$RV \
+	      --format= -p --text --no-color --src-prefix=a/ --dst-prefix=b/ --root --diff-merges=first-parent \
+	      --no-ext-diff --no-textconv -- "$$f" > "$$D/p"; \
+	    LC_ALL=C grep -a '^+' "$$D/p" | LC_ALL=C tr -d '\000' > "$$D/t/$$f"; \
+	  done < "$$D/binary"; \
+	  $(gitleaks_no_waiver) \
+	  docker run --rm $(gitleaks_caps) -v "$$D/t":/scan:ro -w /scan -v "$$D/none":/none:ro -v "$$C":/gl.toml:ro \
+	    $(GITLEAKS_IMAGE) dir . -c /gl.toml --redact -v --ignore-gitleaks-allow \
+	    --gitleaks-ignore-path /none; \
+	fi
+	@set -e; $(GITLEAKS_HISTORY_ENV) $(gitleaks_push_load) C=$$(mktemp); D=$$(mktemp -d); trap 'trap "" HUP INT TERM; rm -rf "$$C" "$$D"' EXIT; trap 'trap "" HUP INT TERM; exit 1' HUP INT TERM; \
+	docker run --rm $(gitleaks_caps) -v '$(subst ','\'',$(CURDIR))':/repo $(LUXLINT) --emit-config gitleaks > "$$C"; \
+	N=$$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n'); [ $${#N} -eq 32 ]; \
+	mkdir -p "$$D/t/commit-message" "$$D/t/tag-message" "$$D/t/mergetag-message" "$$D/none"; \
+	git log $$RV --format="$$N commit-message/%H%n%B" > "$$D/raw"; \
+	X="$$D/objs"; $(gitleaks_push_objects) LC_ALL=C awk -v n="$$N" -v mode=msg "$$GITLEAKS_OBJECTS_AWK" "$$X.c" >> "$$D/raw"; \
+	LC_ALL=C tr -d '\000' < "$$D/raw" > "$$D/msgs"; \
+	LC_ALL=C awk -v n="$$N" -v d="$$D/t" \
+	  '$$1 == n && NF == 2 { if (f != "") close(f); f = d "/" $$2; printf "" > f; next } \
+	   f != "" { print > f }' "$$D/msgs"; \
+	docker run --rm $(gitleaks_caps) -v "$$D/t":/scan:ro -w /scan -v "$$D/none":/none:ro -v "$$C":/gl.toml:ro \
+	  $(GITLEAKS_IMAGE) dir . -c /gl.toml --redact -v --ignore-gitleaks-allow \
+	  --gitleaks-ignore-path /none || { \
+	  echo "REFUSING: a commit or tag MESSAGE carries a finding (the File above names it:"; \
+	  echo "  commit-message/<sha>, tag-message/<object> or mergetag-message/<commit>-<n>). A message is"; \
+	  echo "  published with its commit"; \
+	  echo "  forever. Reword it (git rebase -i, or git filter-repo --message-callback for older"; \
+	  echo "  history), re-run, and ask the OWNER to approve the force-push. Never force-push unapproved."; \
+	  exit 1; }
+	@set -e; $(GITLEAKS_HISTORY_ENV) $(gitleaks_push_load) C=$$(mktemp); D=$$(mktemp -d); trap 'trap "" HUP INT TERM; rm -rf "$$C" "$$D"' EXIT; trap 'trap "" HUP INT TERM; exit 1' HUP INT TERM; \
+	docker run --rm $(gitleaks_caps) -v '$(subst ','\'',$(CURDIR))':/repo $(LUXLINT) --emit-config gitleaks > "$$C"; \
+	mkdir -p "$$D/t" "$$D/none"; \
+	git -c core.quotePath=false -c color.ui=never log $$RV --format= --name-only \
+	  --root --diff-merges=first-parent > "$$D/names"; LC_ALL=C sort -u < "$$D/names" > "$$D/t/paths"; \
+	LC_ALL=C sed -e 's|^refs/heads/||' -e 's|^refs/tags/||' "$$P/refs" > "$$D/t/ref-names"; \
+	docker run --rm $(gitleaks_caps) -v "$$D/t":/scan:ro -w /scan -v "$$D/none":/none:ro -v "$$C":/gl.toml:ro \
+	  $(GITLEAKS_IMAGE) dir . -c /gl.toml --redact -v --ignore-gitleaks-allow \
+	  --gitleaks-ignore-path /none || { \
+	  echo "REFUSING: a file PATH or a branch/tag NAME carries a finding (File: paths or ref-names above)."; \
+	  echo "  A name is published with the history it is in. Rename it (git mv; git branch -m; for older"; \
+	  echo "  history git filter-repo --path-rename), re-run, and ask the OWNER to approve the force-push."; \
+	  exit 1; }
+	@$(if $(filter environment% command,$(origin GIT_IDENTITY_OK)),$(error REFUSING: GIT_IDENTITY_OK comes from the $(origin GIT_IDENTITY_OK), so the caller chose which authors pass the identity pass: set it in the makefile))set -e; $(GITLEAKS_HISTORY_ENV) unset GIT_INDEX_FILE; $(gitleaks_push_dir) I="$$(mktemp)"; Y="$$(mktemp -d)"; trap 'trap "" HUP INT TERM; rm -rf "$$I" "$$Y" "$$P"' EXIT; trap 'trap "" HUP INT TERM; exit 1' HUP INT TERM; \
+	if [ '$(subst ','\'',$(value GIT_IDENTITY_OK))' != '<214140984\+luxardolabs@users\.noreply\.github\.com>$$$$|<noreply@github\.com>$$$$' ]; then \
+	  top=$$(git rev-parse --show-toplevel) && top=$$(CDPATH= cd -P -- "$$top" && pwd -P) || exit 1; \
+	  rp() { readlink -f -- "$$1" 2>/dev/null || { [ ! -L "$$1" ] && d=$$(CDPATH= cd -P -- "$$(dirname -- "$$1")" 2>/dev/null && pwd -P) && printf '%s/%s\n' "$$d" "$$(basename -- "$$1")"; }; }; \
+	  for f in $(foreach f,$(MAKEFILE_LIST),'$(subst ','\'',$(f))'); do \
+	    r=; [ -f "$$f" ] && r=$$(rp "$$f") || r=; rel=$${r#"$$top"/}; \
+	    if [ -z "$$r" ] || [ "$$rel" = "$$r" ] || ! git -c core.fsmonitor=false -C "$$top" ls-files --error-unmatch -- "$$rel" >/dev/null 2>&1 \
+	      || [ "$$(git -C "$$top" hash-object -- "$$rel" 2>/dev/null)" != "$$(git -C "$$top" rev-parse -q --verify "HEAD:$$rel" 2>/dev/null)" ]; then \
+	      echo "REFUSING: GIT_IDENTITY_OK is not the block's own allowance, and make reads $$f, which is not a file this repository commits, unchanged from HEAD (untracked, edited, in another repository, or named with a space): the allowance is honoured only when every makefile make reads is committed here."; exit 1; \
+	    fi; \
+	  done; \
+	fi; \
+	$(gitleaks_push_load) git log $$RV --pretty='%an <%ae>%n%cn <%ce>' > "$$I"; \
+	cp "$$P/refs" "$$Y/refs"; LC_ALL=C sed -n 's/^\(.*@.*\)$$/a ref named <\1>/p' "$$Y/refs" >> "$$I"; \
+	N=$$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n'); [ $${#N} -eq 32 ]; X="$$Y/objs"; $(gitleaks_push_objects) \
+	LC_ALL=C awk -v n="$$N" -v mode=id "$$GITLEAKS_OBJECTS_AWK" "$$X.c" > "$$Y/w0"; LC_ALL=C tr '\000-\010\013-\037\177' '?' < "$$Y/w0" > "$$Y/where"; LC_ALL=C cut -f1 "$$Y/where" >> "$$I"; \
+	LC_ALL=C tr '\000-\011\013-\037\177' '?' < "$$I" > "$$Y/ids"; cat "$$Y/ids" > "$$I"; \
+	bad=$$({ LC_ALL=C grep -avE '$(GIT_IDENTITY_OK)' "$$I" || true; LC_ALL=C awk '/^[^<]*@[^<]*</ { i = index($$0, " <"); if (i > 1 && substr($$0, length($$0)) == ">" && substr($$0, 1, i - 1) == substr($$0, i + 2, length($$0) - i - 2)) next; print }' "$$I" || true; LC_ALL=C grep -avE '^[^<>]* <[^<>]*>$$' "$$I" || true; } | LC_ALL=C sort -u); \
+	if [ -n "$$bad" ]; then \
+	  echo "REFUSING: a non-fleet identity appears in commit or tag METADATA (author/committer/tagger/signer):"; \
+	  echo "$$bad" | LC_ALL=C sed 's/^/    /'; \
+	  echo "$$bad" > "$$Y/bad"; w=$$(LC_ALL=C awk -F '\t' 'NR == FNR { b[$$0]; next } ($$1 in b) { print "    " $$2 ": " $$1 }' "$$Y/bad" "$$Y/where" | LC_ALL=C sort -u); \
+	  if [ -n "$$w" ]; then echo "  read from the raw objects:"; echo "$$w"; \
+	    echo "  A signature carries its signer's user ID when the key is named by address: name it by"; \
+	    echo "  fingerprint (git config user.signingKey <fingerprint>) or sign as the fleet identity, then rewrite."; fi; \
+	  echo "gitleaks cannot see this — it scans diffs, not commit headers, so it reported no leaks."; \
+	  echo "An address here is attached to every affected commit forever, not to one line of one file."; \
+	  echo "Scrub per FLEET-ONBOARDING-STANDARD §2: mirror backup -> git filter-repo -> re-verify with"; \
+	  echo "  git log --branches --tags --glob='refs/notes/*' HEAD --pretty='%an <%ae>%n%cn <%ce>' | sort -u"; \
+	  echo "-> ask the OWNER to approve the force-push, then do it yourself. Never force-push unapproved."; \
+	  exit 1; \
+	fi
 
 ##@ Release
 

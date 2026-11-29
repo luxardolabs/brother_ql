@@ -1,6 +1,6 @@
 {
   "guard": "luxaudit",
-  "guard_version": "0.20.0",
+  "guard_version": "0.22.1",
   "repo": "/repo",
   "packages": 11,
   "source": "requirements/audit.txt, requirements/build.txt",
@@ -14,6 +14,8 @@
   "deferred": [],
   "banned": [],
   "not_audited": [],
+  "vendored": [],
+  "deptry_drift": "",
   "by_public_version": [],
   "warnings": [],
   "image": {
@@ -30,6 +32,6 @@
     "expired": [],
     "unjudged": []
   },
-  "commit": "0c979a1f04730c85ebbe4930d94fd4f20298523e",
-  "generated_at": "2026-11-19T04:20:03Z"
+  "commit": "98354f92251dc431daf76c2d78d9934d3049eae5",
+  "generated_at": "2026-11-29T00:27:13Z"
 }

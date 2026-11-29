@@ -202,3 +202,6 @@ node_modules/
 # Claude Code hook session state (luxarch --emit hooks)
 .claude/.luxpm-path-searches.json
 .claude/.luxpm-hold-notices.json
+
+# Claude Code hook session state (luxarch --emit hooks)
+.claude/.adversarial-rounds.json
