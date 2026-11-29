@@ -131,7 +131,7 @@ def convert(
         last_page = index == len(sources) - 1
         # Load and prepare image
         im = load_image(image_source)
-        im = _fit_source(im, label_spec, model_spec, options)
+        im = _bound_source(im, label_spec, model_spec, options)
         im = prepare_image_mode(im, options["red"])
 
         # Process based on label type
@@ -235,46 +235,68 @@ def _validate_compatibility(
         options["compress"] = False
 
 
-# Modes Image.reduce() averages correctly; an alpha image is reduced premultiplied, so
-# its transparent pixels' hidden colour does not bleed into the edges.
-_REDUCIBLE = {
-    "L": "L",
-    "RGB": "RGB",
-    "CMYK": "CMYK",
-    "F": "F",
-    "LA": "La",
-    "RGBA": "RGBa",
-}
+# 16-bit grayscale has no LANCZOS filter in Pillow; BOX averages it when shrinking.
+_BOX_ONLY_MODES = ("I;16", "I;16L", "I;16B", "I;16N")
 
 
-def _fit_source(
+def _bound_source(
     im: Image.Image, label_spec: Any, model_spec: Any, options: dict[str, Any]
 ) -> Image.Image:
-    """Bound the decoded image by what the label can use, before any full-size copy.
+    """The one size gate: every image is checked and bounded here, before any copy.
 
-    Mode preparation makes full-size copies (an RGBA upload composited on white), so an
-    81-megapixel upload for a 696-dot label cost over a gigabyte. A die-cut label takes
-    at most the head's width by the label's height (a rotation keeps the pixel count),
-    so a larger image is refused here as it would be later. An endless label is scaled
-    to the label's width anyway, so a much wider image is first reduced by a whole
-    factor, which keeps it at least that wide for the final resize.
+    Mode preparation makes full-size copies (an RGBA upload composited on white, a
+    palette image expanded to RGBA), so it must only ever see a label-sized image. This
+    runs right after loading and reads only the image's size until it has decided:
+
+    - a die-cut label takes at most the head's width by the label's height (a rotation
+      keeps the pixel count), so a larger image is refused, as it would be later;
+    - an endless job's printed length is checked against the model's maximum, in the
+      frame the explicit rotation gives, so an over-long upload is refused unread;
+    - an endless image wider than twice the label (after that rotation) is shrunk to
+      twice the label's width, in its own mode, so the later resize and mode
+      preparation work on a small image. Narrower images pass through untouched.
     """
     scale = 2 if options["dpi_600"] else 1
+    width, height = im.size
+
     if not label_spec.is_endless:
         most = model_spec.pixel_width * scale * label_spec.printable_height * scale
-        if im.size[0] * im.size[1] > most:
+        if width * height > most:
             raise ValueError(
-                f"Image {im.size[0]}x{im.size[1]} is larger than label "
+                f"Image {width}x{height} is larger than label "
                 f"{label_spec.identifier} can print"
             )
         return im
 
-    factor = im.size[0] // (label_spec.printable_width * scale)
-    if factor < 2 or im.mode not in _REDUCIBLE:
+    # The explicit rotation is applied later, to the bounded image; here the image is
+    # measured as it will print.
+    turned = options["rotate"] in (90, 270)
+    across, along = (height, width) if turned else (width, height)
+
+    target = label_spec.printable_width * scale
+    shrink = across > 2 * target
+    if shrink:
+        along = max(1, round(along * 2 * target / across))
+        across = 2 * target
+
+    # The rows the final resize to the label's width will make (resize_image's own
+    # arithmetic), from the size it will be given.
+    rows = along if across == target else int(along * (target / across))
+    max_rows = model_spec.min_max_length_dots[1] * scale
+    if rows > max_rows:
+        raise ValueError(
+            f"Image prints {rows} dots long; {model_spec.identifier} prints at most "
+            f"{max_rows} on endless tape"
+        )
+
+    if not shrink:
         return im
-    work = _REDUCIBLE[im.mode]
-    reduced = (im if work == im.mode else im.convert(work)).reduce(factor)
-    return reduced if work == im.mode else reduced.convert(im.mode)
+    size = (along, across) if turned else (across, along)
+    if im.mode in _BOX_ONLY_MODES:
+        return im.resize(size, Image.Resampling.BOX)
+    # resize() falls back to NEAREST for "1" and "P", which keeps a palette image's
+    # transparent index intact; RGBA and LA are resampled premultiplied.
+    return im.resize(size, Image.Resampling.LANCZOS, reducing_gap=2.0)
 
 
 def _initialize_printer(qlr: BrotherQLRaster) -> None:
@@ -300,20 +322,7 @@ def _process_endless(
     if options["rotate"] != "auto" and options["rotate"] != 0:
         im = im.rotate(float(options["rotate"]), expand=True)
 
-    # The job's length, checked BEFORE the resize: a thin, tall upload scales up by the
-    # width ratio (10 x 20000 px becomes 696 x 1,392,000), and the model's maximum
-    # length is all the tape it can print. At 600 DPI there are twice the rows.
-    scale = 2 if options["dpi_600"] else 1
-    target_width = label_spec.printable_width * scale
-    rows = im.size[1]
-    if im.size[0] != target_width:
-        rows = int(im.size[1] * target_width / im.size[0])
-    max_rows = model_spec.min_max_length_dots[1] * scale
-    if rows > max_rows:
-        raise ValueError(
-            f"Image prints {rows} dots long; {model_spec.identifier} prints at most "
-            f"{max_rows} on endless tape"
-        )
+    # The printed length was checked by _bound_source, before any copy.
 
     # Resize to label width. At 600 DPI resize_image scales to twice the width and
     # halves it across, so the rows keep twice the density along the tape.

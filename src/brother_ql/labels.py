@@ -67,6 +67,25 @@ class LabelSpec:
     feed_margin: int = 35
     restricted_to_models: list[str] | None = None
 
+    def __post_init__(self) -> None:
+        """Refuse a label the printer cannot be given, wherever it was defined.
+
+        A zero width, or a die-cut label with no printable height, otherwise fails
+        deep inside convert() with a ZeroDivisionError or TypeError that reaches a CLI
+        user as a traceback.
+        """
+        if self.printable_width <= 0:
+            raise ValueError(
+                f"Label {self.identifier!r}: printable_width must be positive"
+            )
+        if not self.is_endless and (
+            self.printable_height is None or self.printable_height <= 0
+        ):
+            raise ValueError(
+                f"Label {self.identifier!r}: a {self.kind.value} label needs a "
+                "positive printable_height"
+            )
+
     @property
     def dots_printable(self) -> tuple[int, int]:
         """Legacy property for compatibility."""

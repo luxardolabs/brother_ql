@@ -127,7 +127,7 @@ def prepare_image_mode(im: Image.Image, red: bool = False) -> Image.Image:
         im = im.convert("L")
 
     # A transparent palette index or colour key (GIF, PNG tRNS) is background, not ink.
-    if "transparency" in im.info and im.mode in ("P", "L", "RGB"):
+    if "transparency" in im.info and im.mode in ("1", "P", "L", "RGB"):
         im = im.convert("RGBA")
 
     # Handle transparency
