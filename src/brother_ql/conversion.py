@@ -347,9 +347,8 @@ def _prepare_in_bands(
     colour keys resolved, 16-bit scaled), so every mode is averaged as the brightness
     it prints as, and thin lines are kept. The width is resampled band by band (a
     width-only resample mixes pixels within a row only, so it is exact per band), then
-    the height in one pass over the label-wide result. A shrink by a large factor first
-    averages whole blocks of pixels, as Pillow's reducing_gap does, so the resample's
-    filter spans a bounded number of source pixels. The image is taken out of `held`
+    the height in one pass over the label-wide result, with Pillow's reducing_gap. The
+    image is taken out of `held`
     and released after the first pass: the caller passes the only reference, so the
     source and the second pass's copies are never in memory together.
     """
@@ -364,21 +363,14 @@ def _prepare_in_bands(
     mode = prepare_image_mode(im.crop((0, 0, im.width, 1)), red, scale).mode
     mode = "L" if mode == "1" else mode
 
-    # A large shrink in height averages whole blocks of rows inside each band first:
-    # a band holds a whole number of blocks, so the blocks are the same as the whole
-    # image's. The label-wide image then holds one row per block, not per source row.
     rows_per_band = max(1, BAND_PIXELS // im.width)
-    block = max(1, min(int(im.height / height / _GAP), rows_per_band))
-    rows_per_band -= rows_per_band % block
-    narrow = Image.new(mode, (width, -(-im.height // block)))
+    narrow = Image.new(mode, (width, im.height))
     for top in range(0, im.height, rows_per_band):
         band = im.crop((0, top, im.width, min(top + rows_per_band, im.height)))
         band = prepare_image_mode(band, red, scale).convert(mode)
-        if block > 1:
-            band = band.reduce((1, block))
         if band.width != width:
             band = band.resize((width, band.height), lanczos, reducing_gap=_GAP)
-        narrow.paste(band, (0, top // block))
+        narrow.paste(band, (0, top))
     del im, band
 
     if narrow.height == height:
@@ -386,8 +378,8 @@ def _prepare_in_bands(
     return narrow.resize((width, height), lanczos, reducing_gap=_GAP)
 
 
-# A shrink beyond this factor averages blocks first; the LANCZOS filter then shrinks
-# by at most this much, so its coefficients stay a small multiple of the output.
+# Pillow's reducing_gap: a large shrink averages whole blocks before the LANCZOS pass,
+# so the filter's coefficients stay a small multiple of the output.
 _GAP = 2.0
 
 

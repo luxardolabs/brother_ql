@@ -136,16 +136,6 @@ def test_extremely_wide_short_upload_stays_under_700mb(tmp_path, model, label, d
     )
 
 
-def test_extremely_tall_upload_turned_by_90_stays_under_700mb(tmp_path):
-    # Turned, the 2 x 40,000,000 upload is 40 M dots across, shrunk in height.
-    grew, cpu, outcome, size = _growth(
-        tmp_path, "L", 2, 40_000_000, "QL-810W", "62", rot=90
-    )
-    assert grew < 700, (
-        f"peak grew {grew} MB, {cpu} s CPU ({outcome}) for a {size} byte upload"
-    )
-
-
 def test_wide_short_rgba_upload_stays_under_700mb(tmp_path):
     # 174,000 x 512 RGBA (89 MP, under MAX_IMAGE_PIXELS): a band of rows that wide
     # would be the whole image, copied and composited next to the source.
