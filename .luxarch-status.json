@@ -1,6 +1,6 @@
 {
   "guard": "luxarch",
-  "guard_version": "0.377.7",
+  "guard_version": "0.378.0",
   "repo": "/repo",
   "targets": [
     {
@@ -932,6 +932,18 @@
         "example": ""
       },
       {
+        "rule": "repo.prod_deploy_wired",
+        "status": "INERT",
+        "since": "0.378.0",
+        "violations": 0,
+        "crashed": false,
+        "deferred": false,
+        "inert": true,
+        "inert_reason": "no makefile defines prod-sync, prod-deploy, prod-health, prod-ps or prod-logs \u2014 no prod deploy to judge",
+        "fix": "",
+        "example": ""
+      },
+      {
         "rule": "repo.poetry_version_consistent",
         "status": "INERT",
         "since": "0.268.0",
@@ -976,6 +988,18 @@
         "deferred": false,
         "inert": false,
         "inert_reason": "",
+        "fix": "",
+        "example": ""
+      },
+      {
+        "rule": "repo.migrations_run_at_deploy",
+        "status": "INERT",
+        "since": "0.378.0",
+        "violations": 0,
+        "crashed": false,
+        "deferred": false,
+        "inert": true,
+        "inert_reason": "no alembic migration chain: nothing to migrate at deploy",
         "fix": "",
         "example": ""
       },
@@ -1081,7 +1105,7 @@
       "FAIL": 0,
       "XFAIL": 0,
       "XPASS": 0,
-      "INERT": 45
+      "INERT": 47
     }
   },
   "summary": {
@@ -1089,8 +1113,8 @@
     "FAIL": 0,
     "XFAIL": 0,
     "XPASS": 0,
-    "INERT": 45
+    "INERT": 47
   },
-  "commit": "369c1ce123bed1b9dce47d76f7ed546716d7ee20",
-  "generated_at": "2026-11-30T22:55:16Z"
+  "commit": "48347adbda23a897538538554860ae9b09756745",
+  "generated_at": "2026-11-30T23:14:19Z"
 }

@@ -44,7 +44,7 @@ LUX_REGISTRY ?=
 # trails the published :latest (it is the first step of `make check`), and
 # `make guard-upgrade` bumps every pin and prints what newly bites. Keep the `:=` form —
 # guard-upgrade's sed rewrites exactly these three lines.
-LUXARCH_VERSION  := 0.377.7
+LUXARCH_VERSION  := 0.378.0
 LUXLINT_VERSION  := 0.84.0
 LUXAUDIT_VERSION := 0.22.1
 
@@ -56,7 +56,7 @@ LUXAUDIT_IMAGE ?= $(LUX_REGISTRY)/luxardolabs/luxaudit:$(LUXAUDIT_VERSION)
 REGISTRY = $(LUX_REGISTRY)
 LUXLINT  = $(LUXLINT_IMAGE)
 
-# luxarch:guard-run asset v15 - DO NOT edit this marker line; it is how repo.emitted_assets_current knows your copy is current. Re-emit with `luxarch --emit guard-run`.
+# luxarch:guard-run asset v16 - DO NOT edit this marker line; it is how repo.emitted_assets_current knows your copy is current. Re-emit with `luxarch --emit guard-run`.
 # ── GUARD_RUN: how every guard sees this checkout ───────────────────────────────────────────────────
 # Emitted by `luxarch --emit guard-run`; paste it above the targets that run the guards (`status:`, and
 # `arch:` / `lint:` / `audit:` where they run a guard image).
@@ -171,22 +171,35 @@ override GUARD_RUN = eval "$$GUARD_SLOT_SH"; gs_mem='$(subst ','\'',$(guard_cap_
 #     it closes 0 and 3 to 8, so a lock its job holds there (a gate leg's place on 8, a recipe's
 #     own `flock`) ends with the job, not with the slot the waiter waits for. A held lock is the proof on every path: no
 #     descriptor or token earns a slot whose lock nobody holds.
-#   - HOW MANY (v15): unset, HEAVY_SLOTS is a ceiling from the machine's capacity as docker reports
-#     it (`docker info`, asked once per make): one slot per 2 CPUs, and no more than 85% of its memory
-#     holds at HEAVY_MEMORY each, at least 1; 3 where docker cannot say. So the caps of every slot
-#     never add up past 85% of the memory. HEAVY_MEMORY, each container's hard cap and what one job
-#     is counted at, is 9g by default (half of two thirds of a machine where that is less, or all of
-#     two thirds where half would be under 4g): a gate's two legs then run at 4.5g each, above the
-#     4143 MiB a full luxarch scan of the fleet's largest repo peaked at. A 32-CPU, 57 GiB machine
-#     runs up to 5, a 32-CPU, 96 GiB one up to 9, a 64-CPU, 128 GiB one up to 12.
-#   - ADMITTED BY USE (v15): below the ceiling, a job takes a free slot while no other slot is held,
-#     or while the machine's available memory (`MemAvailable`, /proc/meminfo) covers HEAVY_MEMORY for
-#     it and for every job admitted in the last minute (their memory is not in use yet; each admission touches its own `slot.<n>.at.<uid>`). Admission
-#     runs under one lock in HEAVY_SLOT_DIR (`.admit`), so jobs starting together are counted one by
-#     one. A job that waits says why, naming only the jobs that hold a slot: every slot in use, or the
-#     memory available and what it needs. With no /proc (macOS) only the ceiling applies.
-#     Set HEAVY_SLOTS or HEAVY_MEMORY in Makefile.local to size a machine by hand; a count whose caps
-#     add up past 85% of the memory says so once on stderr.
+#   - HOW MANY (v16): unset, HEAVY_SLOTS is a ceiling from the machine as docker reports it
+#     (`docker info`, asked once per make): one slot per 2 CPUs, and no more than 85% of its memory
+#     holds at 4096 MiB a job (what a full luxarch scan of the fleet's largest repo peaks at), at
+#     least 1; 3 where docker cannot say. A 32-CPU, 57 GiB machine runs up to 12, a 32-CPU, 96 GiB
+#     one up to 16, a 64-CPU, 128 GiB one up to 27. The ceiling bounds the CPUs; memory is judged per
+#     job as it is admitted, below.
+#   - EACH JOB'S CAP (v16): HEAVY_MEMORY, each container's hard cap, is by default the largest of
+#     a third of two thirds of the machine (18.7 GiB on an 82 GiB machine), half of two thirds up to
+#     9g, and two thirds up to 5461m: never less than a smaller machine gets, and a gate's two legs
+#     run at half of it each, so a heavy suite keeps the memory it was measured to need. The cap is a
+#     limit, not a reservation.
+#   - ADMITTED BY USE (v16): below the ceiling, a job takes a free slot while no other slot is held,
+#     or while the machine's available memory (`MemAvailable`, /proc/meminfo) covers its request,
+#     half its HEAVY_MEMORY, plus what every running heavy job has yet to use of its own request
+#     (each records its request and cap in `slot.<n>.rq` as it takes the slot; every slot file is
+#     read, however high)
+#     (the request less the memory its containers use now, their own and not the page cache
+#     MemAvailable already counts as free: `anon` in each cgroup's memory.stat, found by the
+#     `fleet.heavy-slot` label; all of it where that cannot be read). So the memory the running jobs
+#     really use decides how many more start, and a job that has not grown yet still holds its
+#     request. Where free memory cannot be read (no /proc, as on macOS; DOCKER_HOST naming another
+#     machine's daemon; or a /proc whose total is not the memory docker reports, a docker context
+#     or a VM) a job is admitted only while its cap and every running job's fit in 85% of the
+#     memory docker has. Admission runs under one lock in HEAVY_SLOT_DIR (`.admit`), so jobs
+#     starting together are counted one by one; a job takes the highest free slot, leaving the low
+#     ones, which blocks that count fewer slots also use. A job that waits says why, naming only the
+#     jobs that hold a slot: every slot in use, or the memory and what it needs.
+#     Set HEAVY_SLOTS or HEAVY_MEMORY in Makefile.local to size a machine by hand; a HEAVY_MEMORY past
+#     85% of the memory says so once on stderr.
 #     HEAVY_MEMORY is read as docker reads a size (24g, 24GB, 24GiB and 24576MB are one size); a
 #     value docker would not read is refused.
 #   - A GATE'S LEGS SHARE ITS SLOT (v14): the check gate holds one slot and runs its legs at once,
@@ -254,9 +267,9 @@ override guard_comma := ,
 # leg): each leg at HEAVY_LEG_MEMORY or the whole budget, whichever is less, as many at once as fit.
 override guard_leg_cap = $(shell awk -v m='$(or $(guard_leg_env),$(guard_memory_mib))' -v l='$(guard_leg_mib)' 'BEGIN { print (l + 0 < m + 0 ? l : m) + 0 }')
 override guard_leg_fit = $(shell awk -v m='$(or $(guard_leg_env),$(guard_memory_mib))' -v l='$(guard_leg_mib)' 'BEGIN { k = int(m / l); print (k < 1 ? 1 : k) }')
-# The memory one job is counted at, in MiB: its cap, HEAVY_MEMORY.
-override guard_per_slot = $(guard_memory_mib)
-override guard_default_slots = $(eval override guard_default_slots := $(or $(shell set -- $(guard_machine); [ $$# = 2 ] || exit 0; awk -v c="$$1" -v m="$$2" -v p='$(guard_per_slot)' 'BEGIN { if (p < 256) p = 256; n = int(c / 2); k = int(m * 0.85 / p); if (k < n) n = k; if (n < 1) n = 1; if (n > 9999) n = 9999; print n }'),3))$(guard_default_slots)
+# The memory one job is counted at when it is admitted, in MiB: half its cap, HEAVY_MEMORY (at least 1).
+override guard_per_slot = $(shell awk -v m='$(guard_memory_mib)' 'BEGIN { k = int(m / 2); print (k < 1 ? 1 : k) }')
+override guard_default_slots = $(eval override guard_default_slots := $(or $(shell set -- $(guard_machine); [ $$# = 2 ] || exit 0; awk -v c="$$1" -v m="$$2" 'BEGIN { n = int(c / 2); k = int(m * 0.85 / 4096); if (k < n) n = k; if (n < 1) n = 1; if (n > 9999) n = 9999; print n }'),3))$(guard_default_slots)
 HEAVY_SLOTS ?= $(guard_default_slots)
 HEAVY_SLOT_DIR ?= /var/tmp/fleet-heavy-slots
 # ── Heavy-job caps: how much of the machine one guard or test container may take ────────────────────
@@ -268,15 +281,15 @@ HEAVY_SLOT_DIR ?= /var/tmp/fleet-heavy-slots
 # its database, and when the VM runs out the kernel's OOM killer
 # picks whichever it likes: on one Mac it took the app and Postgres. Capped, a run that hits its own
 # limit is the one killed, exit 137, and it says so. Machine configuration, like HEAVY_SLOTS, set in
-# Makefile.local; unset, it is 9g, or half of two thirds of the Docker VM's memory where that is less
-# (all of two thirds where half would be under 4g; `docker info`); 6g where docker cannot say. HEAVY_CPUS, when set,
+# Makefile.local; unset, it is the largest of a third of two thirds of the Docker VM's memory, half
+# of two thirds up to 9g, and two thirds up to 5461m (`docker info`); 6g where docker cannot say. HEAVY_CPUS, when set,
 # adds `--cpus`; unset there is no CPU cap (a suite that sizes its workers from the host's cores, as
 # pytest-xdist's `-n auto` does, would run them all inside the quota).
 # Each also runs at `--oom-score-adj=500`, so when the VM runs out anyway the kernel kills a guard
 # or test container before the app and its database, which compose ranks at -500
 # (`repo.compose_oom_ranked`).
 # (recursive, so `docker info` runs only when a heavy-job setting is expanded, once per make)
-override guard_default_memory = $(or $(shell set -- $(guard_machine); [ $$# = 2 ] || exit 0; awk -v m="$$2" 'BEGIN { t = int(m * 2 / 3); k = int(t / 2); if (k > 9216) k = 9216; if (k < 4096) k = t; if (k < 1024) k = 1024; print k "m" }'),6g)
+override guard_default_memory = $(or $(shell set -- $(guard_machine); [ $$# = 2 ] || exit 0; awk -v m="$$2" 'BEGIN { t = int(m * 2 / 3); k = int(t / 3); h = int(t / 2); if (h > 9216) h = 9216; if (h > k) k = h; s = (t < 5461 ? t : 5461); if (s > k) k = s; if (k < 1024) k = 1024; print k "m" }'),6g)
 HEAVY_MEMORY ?= $(guard_default_memory)
 # Unset, one leg of a gate is capped at half the slot's HEAVY_MEMORY (whole MiB, at least 1), so a
 # gate runs two legs at once and each leg's suite keeps room for one test that grows.
@@ -292,13 +305,13 @@ override guard_caps = $(guard_caps_from)$(if $(guard_memory_mib),)--oom-score-ad
 override guard_cap_mib = $(or $(guard_leg_env),$(guard_memory_mib))
 override guard_caps_at = $(guard_caps_from)--oom-score-adj=500 --memory=$(strip $(1))m --memory-swap=$(strip $(1))m$(if $(HEAVY_CPUS), --cpus='$(subst ','\'',$(HEAVY_CPUS))')
 # the run, then its exit: 137 is a SIGKILL, which for a capped container is almost always its own limit
-override guard_capped = if [ -z "$$gs_x" ] && [ "$${1:-}" = docker ] && [ "$${2:-}" = run ]; then shift 2; set -- docker run --label "fleet.heavy-slot=$$gs_f" $${LUXARCH_LAND_RUN:+--label "fleet.land-run=$$LUXARCH_LAND_RUN"} "$$@"; fi; gs_rc=0; "$$@" || gs_rc=$$?; [ "$$gs_rc" != 137 ] || echo "$$gs_job: the container was killed (exit 137), most likely at its memory cap ($$gs_mem): raise $${gs_mem%% *} in Makefile.local, or lower HEAVY_SLOTS so the machine has room" >&2; exit "$$gs_rc"
+override guard_capped = if [ -z "$$gs_x" ] && [ "$${1:-}" = docker ] && [ "$${2:-}" = run ]; then shift 2; set -- docker run --label "fleet.heavy-slot=$$gs_f" $${LUXARCH_LAND_RUN:+--label "fleet.land-run=$$LUXARCH_LAND_RUN"} "$$@"; fi; gs_rc=0; "$$@" || gs_rc=$$?; [ "$$gs_rc" != 137 ] || echo "$$gs_job: the container was killed (exit 137): at its memory cap ($$gs_mem), or by the kernel when the machine ran out of memory (\`dmesg\` says which): at its cap, raise $${gs_mem%% *} in Makefile.local; out of memory, lower HEAVY_SLOTS so the machine has room" >&2; exit "$$gs_rc"
 # make's own flags are what MAKEFLAGS holds before ` -- `: a variable's value after it can read like a flag.
 override guard_space := $(subst x,,x x)
 override guard_flags = $(subst :SP:, ,$(firstword $(subst :CUT:, ,$(subst $(guard_space),:SP:,$(subst $(guard_space)--$(guard_space),:CUT:,x $(MAKEFLAGS))))))
-override guard_slot_vals = $(foreach v,HEAVY_SLOTS HEAVY_SLOT_DIR,$(if $(filter environment% command,$(origin $(v))),$(error REFUSING: $(v) comes from the $(origin $(v)), so the caller chose how many heavy jobs this machine runs at once: set it in Makefile.local)))$(if $(filter --eval=%,$(MAKEFLAGS)),$(error REFUSING: --eval adds makefile text from the command line, which could choose the heavy-job slots: put it in Makefile.local))$(if $(guard_dry),,$(if $(filter -I% --include-dir%,$(guard_flags)),$(error REFUSING: -I lets make read a Makefile.local from another directory, which could choose the heavy-job slots: run without it)))'$(subst ','\'',$(HEAVY_SLOT_DIR))' '$(subst ','\'',$(HEAVY_SLOTS))' '$(subst ','\'',make $@ in $(CURDIR))' '$(guard_memory_mib):$(subst ','\'',$(HEAVY_MEMORY))' '$(guard_per_slot)'
+override guard_slot_vals = $(foreach v,HEAVY_SLOTS HEAVY_SLOT_DIR,$(if $(filter environment% command,$(origin $(v))),$(error REFUSING: $(v) comes from the $(origin $(v)), so the caller chose how many heavy jobs this machine runs at once: set it in Makefile.local)))$(if $(filter --eval=%,$(MAKEFLAGS)),$(error REFUSING: --eval adds makefile text from the command line, which could choose the heavy-job slots: put it in Makefile.local))$(if $(guard_dry),,$(if $(filter -I% --include-dir%,$(guard_flags)),$(error REFUSING: -I lets make read a Makefile.local from another directory, which could choose the heavy-job slots: run without it)))'$(subst ','\'',$(HEAVY_SLOT_DIR))' '$(subst ','\'',$(HEAVY_SLOTS))' '$(subst ','\'',make $@ in $(CURDIR))' '$(guard_memory_mib):$(subst ','\'',$(HEAVY_MEMORY))' '$(guard_per_slot)' '$(word 2,$(guard_machine))'
 override guard_slot = $(if $(guard_dry),:,set -- $(guard_slot_vals); $(guard_slot_body) :)
-override guard_slot_body = gs_d=$$1 gs_n=$$2 gs_job=$$3 gs_ov=$$4 gs_rq=$$5; shift 5; \
+override guard_slot_body = gs_d=$$1 gs_n=$$2 gs_job=$$3 gs_ov=$$4 gs_rq=$$5 gs_dm=$$6; shift 6; gs_cp=$${gs_ov%%:*}; \
   case "$$gs_n" in (""|0*|*[!0-9]*|?????*) echo "REFUSING: HEAVY_SLOTS is \"$$gs_n\", not a whole number from 1 to 9999: set it in Makefile.local" >&2; exit 2;; esac; \
   gs_x=; gs_p=; gs_pa=; gs_nw=; gs_la=; gs_im=; gs_rn=; gs_sk=; for gs_a in "$$@"; do case "$$gs_p" in (--rule) case "$$gs_a" in (*[![:space:],]*) gs_x=1;; esac;; (--path) [ -z "$$gs_im" ] || case "$$gs_a" in (*[![:space:]]*) gs_pa=1;; (*) gs_nw=1;; esac;; esac; \
     case "$$gs_a" in (--rule=*[![:space:],]*|--emit|--emit=?*|--emit-*|--doc|--doc=?*|--docs|--playbook|--playbook=?*|--version|--list-rules|--changelog|--new-rules|--coverage-ratchet|--help) gs_x=1;; (--entrypoint|--entrypoint=*) gs_nw=1;; esac; \
@@ -311,11 +324,21 @@ override guard_slot_body = gs_d=$$1 gs_n=$$2 gs_job=$$3 gs_ov=$$4 gs_rq=$$5; shi
       if [ -n "$$gs_mj" ] && [ -n "$$gs_mn" ] && { [ "$$gs_mj" -gt 0 ] || [ "$$gs_mn" -ge 373 ]; }; then gs_la=1; fi;; esac;; esac; fi; gs_p=$$gs_a; done; \
   [ -z "$$gs_pa" ] || [ -n "$$gs_nw" ] || [ -z "$$gs_la" ] || gs_x=1; \
   gs_who() { gs_t=$$(mktemp "$$gs_d/.who.XXXXXX") && { printf "%s\n" "$$gs_job (shell pid $$$$, user $$(id -un 2>/dev/null))" > "$$gs_t"; chmod 644 "$$gs_t"; mv -f "$$gs_t" "$$gs_f.who" 2>/dev/null || rm -f "$$gs_t"; }; }; \
-  gs_free() { awk '$$1 == "MemAvailable:" { print int($$2 / 1024); f = 1; exit } END { if (!f) print "" }' /proc/meminfo 2>/dev/null; }; \
+  gs_free() { case "$${DOCKER_HOST:-}" in (""|unix://*) ;; (*) return 0;; esac; \
+    awk -v dm="$$gs_dm" '$$1 == "MemTotal:" { t = int($$2 / 1024) } $$1 == "MemAvailable:" { a = int($$2 / 1024); f = 1 } \
+      END { if (!f || (dm + 0 > 0 && (t < dm * 0.9 || t > dm * 1.1))) print ""; else print a }' /proc/meminfo 2>/dev/null; }; \
+  gs_used() { gs_u=0; for gs_c in $$(docker ps -q --no-trunc --filter "label=fleet.heavy-slot=$$1" 2>/dev/null); do case "$$gs_c" in (*[!0-9a-f]*) continue;; esac; \
+      for gs_cg in "/sys/fs/cgroup/system.slice/docker-$$gs_c.scope" "/sys/fs/cgroup/docker/$$gs_c"; do if [ -r "$$gs_cg/memory.stat" ]; then gs_b=$$(awk '$$1 == "anon" { print $$2; exit }' "$$gs_cg/memory.stat" 2>/dev/null); \
+        case "$$gs_b" in (""|*[!0-9]*) gs_b=0;; esac; gs_u=$$((gs_u + gs_b / 1048576)); break; fi; done; done; echo "$$gs_u"; }; \
   gs_held() { [ -f "$$gs_d/slot.$$1" ] || return 1; ( exec 9<"$$gs_d/slot.$$1"; gs_lock ) 2>/dev/null; [ $$? = 75 ]; }; \
-  gs_room() { gs_ot=0; gs_rc=0; gs_j=1; while [ "$$gs_j" -le "$$gs_n" ]; do if [ "$$gs_j" != "$$1" ] && gs_held "$$gs_j"; then gs_ot=$$((gs_ot + 1)); \
-      [ -z "$$(find "$$gs_d" -maxdepth 1 -name "slot.$$gs_j.at.*" -mmin -1 2>/dev/null)" ] || gs_rc=$$((gs_rc + 1)); fi; gs_j=$$((gs_j + 1)); done; \
-    [ "$$gs_ot" = 0 ] && return 0; gs_fm=$$(gs_free); case "$$gs_fm" in (""|*[!0-9]*) return 0;; esac; gs_nd=$$(( $${gs_rq:-0} * (1 + gs_rc) )); [ "$$gs_fm" -ge "$$gs_nd" ]; }; \
+  gs_top() { gs_tp=$$gs_n; for gs_x in "$$gs_d"/slot.*; do gs_x=$${gs_x\#\#*/slot.}; case "$$gs_x" in (""|*[!0-9]*|?????*) continue;; esac; [ "$$gs_x" -le "$$gs_tp" ] || gs_tp=$$gs_x; done; echo "$$gs_tp"; }; \
+  gs_sized() { gs_hr=$$gs_rq; gs_hc=$$gs_cp; if [ -f "$$gs_d/slot.$$1.rq" ] && [ ! -L "$$gs_d/slot.$$1.rq" ]; then read -r gs_a gs_b < "$$gs_d/slot.$$1.rq" || :; \
+      case "$$gs_a:$$gs_b" in (*[!0-9:]*|:*|*:) ;; (*) gs_hr=$$gs_a; gs_hc=$$gs_b;; esac; fi; }; \
+  gs_room() { gs_ot=0; gs_rs=0; gs_cs=0; gs_np=; gs_j=1; gs_tp=$$(gs_top); while [ "$$gs_j" -le "$$gs_tp" ]; do if [ "$$gs_j" != "$$1" ] && gs_held "$$gs_j"; then gs_ot=$$((gs_ot + 1)); \
+      gs_sized "$$gs_j"; gs_cs=$$((gs_cs + gs_hc)); gs_u=$$(gs_used "$$gs_d/slot.$$gs_j"); [ "$$gs_u" -ge "$$gs_hr" ] || gs_rs=$$((gs_rs + gs_hr - gs_u)); fi; gs_j=$$((gs_j + 1)); done; \
+    [ "$$gs_ot" = 0 ] && return 0; gs_fm=$$(gs_free); gs_nd=$$(( $${gs_rq:-0} + gs_rs )); \
+    case "$$gs_fm" in (""|*[!0-9]*) case "$$gs_dm:$$gs_cp" in (*[!0-9:]*|:*|*:) return 0;; esac; gs_np=1; gs_fm=$$((gs_dm * 85 / 100)); gs_nd=$$((gs_cs + gs_cp));; esac; \
+    [ "$$gs_fm" -ge "$$gs_nd" ]; }; \
   gs_admit() { gs_af=$$gs_d/.admit; if [ ! -e "$$gs_af" ] && [ ! -L "$$gs_af" ]; then gs_t=$$(mktemp "$$gs_d/.slot.XXXXXX") && { chmod 644 "$$gs_t"; ln "$$gs_t" "$$gs_af" 2>/dev/null || :; rm -f "$$gs_t"; }; fi; \
     [ -f "$$gs_af" ] && [ ! -L "$$gs_af" ] && exec 8<"$$gs_af" || return 0; \
     if [ -n "$$gs_fl" ]; then flock 8; else python3 -I -c "import fcntl; fcntl.flock(8, fcntl.LOCK_EX)"; fi; }; \
@@ -336,25 +359,26 @@ override guard_slot_body = gs_d=$$1 gs_n=$$2 gs_job=$$3 gs_ov=$$4 gs_rq=$$5; shi
       gs_a=$$(sed -e "s/.*) . //" -e "s/ .*//" "/proc/$$gs_a/stat" 2>/dev/null) || gs_a=; done; \
     if [ -n "$${gs_anc:-}" ]; then exec 9<"$$gs_f"; ( if [ -n "$$gs_fl" ]; then flock 9; else python3 -I -c "import fcntl; fcntl.flock(9, fcntl.LOCK_EX)"; fi && gs_who ) </dev/null >/dev/null 2>&1 3<&- 4<&- 5<&- 6<&- 7<&- 8<&- & fi; fi; \
   if [ -z "$$gs_x$$gs_have" ]; then \
-    if [ -n "$$gs_ov" ] && command -v docker >/dev/null 2>&1; then gs_mt=$$(docker info --format '{{.MemTotal}}' 2>/dev/null) || gs_mt=; case "$$gs_mt" in (""|*[!0-9]*) ;; (*) \
-      awk -v n="$$gs_n" -v p="$${gs_ov%%:*}" -v v="$${gs_ov\#*:}" -v t="$$gs_mt" -v j="$$gs_job" 'BEGIN { m = int(t / 1048576); if (n * p > m * 0.85) printf "%s: HEAVY_SLOTS %d at HEAVY_MEMORY %s each is %d MiB, more than 85%% of the %d MiB docker has (%d MiB): when the jobs grow at once the OOM killer takes guard and test containers mid-run; lower HEAVY_MEMORY or HEAVY_SLOTS in Makefile.local until they fit\n", j, n, v, n * p, m, int(m * 0.85) }' >&2;; esac; fi; \
+    case "$$gs_dm:$$gs_cp" in (*[!0-9:]*|:*|*:) ;; (*) \
+      awk -v p="$$gs_cp" -v v="$${gs_ov\#*:}" -v m="$$gs_dm" -v j="$$gs_job" 'BEGIN { if (p > m * 0.85) printf "%s: HEAVY_MEMORY %s is %d MiB, more than 85%% of the %d MiB docker has (%d MiB): one job that grows to it takes the memory the app and its database need, and the OOM killer takes guard and test containers mid-run; lower HEAVY_MEMORY in Makefile.local\n", j, v, p, m, int(m * 0.85) }' >&2;; esac; \
     if [ -L "$$gs_d" ] || { [ ! -d "$$gs_d" ] && ! mkdir -m 1777 "$$gs_d" 2>/dev/null && [ ! -d "$$gs_d" ]; }; then \
       echo "REFUSING: the heavy-job slot directory $$gs_d (HEAVY_SLOT_DIR) is not a directory this job can use" >&2; exit 2; fi; \
-    gs_w=; gs_r=75; while :; do gs_admit; gs_i=1; \
-      while [ "$$gs_i" -le "$$gs_n" ]; do gs_f=$$gs_d/slot.$$gs_i; \
+    gs_w=; gs_r=75; while :; do gs_admit; gs_i=$$gs_n; \
+      while [ "$$gs_i" -ge 1 ]; do gs_f=$$gs_d/slot.$$gs_i; \
         if [ ! -e "$$gs_f" ] && [ ! -L "$$gs_f" ]; then gs_t=$$(mktemp "$$gs_d/.slot.XXXXXX") && { chmod 644 "$$gs_t"; ln "$$gs_t" "$$gs_f" 2>/dev/null || :; rm -f "$$gs_t"; }; fi; \
         if [ -L "$$gs_f" ] || [ ! -f "$$gs_f" ] || [ ! -r "$$gs_f" ]; then \
           echo "REFUSING: $$gs_f is not a plain file this job can read, so the heavy-job slots cannot be counted: remove it" >&2; exit 2; fi; \
         exec 9<"$$gs_f"; gs_r=0; gs_lock || gs_r=$$?; [ "$$gs_r" != 0 ] || ! gs_busy "$$gs_f" || gs_r=75; \
-        if [ "$$gs_r" = 0 ] && ! gs_room "$$gs_i"; then exec 9<&-; gs_r=75; gs_mw=1; break; fi; [ "$$gs_r" = 75 ] || break 2; gs_i=$$((gs_i + 1)); done; \
+        if [ "$$gs_r" = 0 ] && ! gs_room "$$gs_i"; then exec 9<&-; gs_r=75; gs_mw=1; break; fi; [ "$$gs_r" = 75 ] || break 2; gs_i=$$((gs_i - 1)); done; \
       exec 8<&-; \
-      if [ -z "$$gs_w" ]; then gs_w=0; elif [ "$$gs_w" = 0 ]; then gs_w=1; gs_h=; gs_hn=0; gs_i=1; while [ "$$gs_i" -le "$$gs_n" ]; do gs_held "$$gs_i" || { gs_i=$$((gs_i + 1)); continue; }; gs_hn=$$((gs_hn + 1)); gs_o=; gs_f=$$gs_d/slot.$$gs_i.who; \
+      if [ -z "$$gs_w" ]; then gs_w=0; elif [ "$$gs_w" = 0 ]; then gs_w=1; gs_h=; gs_hn=0; gs_i=1; gs_tp=$$(gs_top); while [ "$$gs_i" -le "$$gs_tp" ]; do gs_held "$$gs_i" || { gs_i=$$((gs_i + 1)); continue; }; gs_hn=$$((gs_hn + 1)); gs_o=; gs_f=$$gs_d/slot.$$gs_i.who; \
           if [ -f "$$gs_f" ] && [ ! -L "$$gs_f" ]; then read -r gs_o < "$$gs_f" || :; fi; gs_h="$$gs_h$${gs_h:+; }$${gs_o:-slot $$gs_i: holder unknown}"; gs_i=$$((gs_i + 1)); done; \
-        if [ -n "$${gs_mw:-}" ]; then echo "$$gs_job: waiting for memory: $$(gs_free) MiB available, this job needs $$gs_nd MiB (HEAVY_MEMORY $$gs_rq MiB, for it and $$gs_rc admitted in the last minute); running ($$gs_hn): $$gs_h" >&2; \
+        if [ -n "$${gs_mw:-}" ] && [ -n "$$gs_np" ]; then echo "$$gs_job: waiting for memory: no free-memory reading here, so the caps of this job and the $$gs_ot running ($$gs_nd MiB, each its own HEAVY_MEMORY) must fit in 85% of the $$gs_dm MiB docker has; running ($$gs_hn): $$gs_h" >&2; \
+        elif [ -n "$${gs_mw:-}" ]; then echo "$$gs_job: waiting for memory: $$gs_fm MiB available, this job needs $$gs_nd MiB (its request, $$gs_rq MiB, half of HEAVY_MEMORY, and what the $$gs_ot running have yet to use of their own); running ($$gs_hn): $$gs_h" >&2; \
         else echo "$$gs_job: waiting for a heavy-job slot ($$gs_n in use in $$gs_d, held by: $$gs_h)" >&2; fi; fi; gs_mw=; \
       sleep 1; done; \
     [ "$$gs_r" = 0 ] || { echo "REFUSING: could not lock the heavy-job slot $$gs_f with flock(1) or python3 (exit $$gs_r)" >&2; exit 2; }; \
-    gs_who; gs_at=$$gs_f.at.$$(id -u 2>/dev/null || echo 0); [ -L "$$gs_at" ] || touch "$$gs_at" 2>/dev/null || :; exec 8<&-; fi; \
+    gs_who; gs_t=$$(mktemp "$$gs_d/.rq.XXXXXX") && { printf '%s %s\n' "$$gs_rq" "$$gs_cp" > "$$gs_t"; chmod 644 "$$gs_t"; mv -f "$$gs_t" "$$gs_f.rq" 2>/dev/null || rm -f "$$gs_t"; }; exec 8<&-; fi; \
   if [ -z "$$gs_x" ]; then FLEET_HEAVY_SLOT="$$$$:$$(gs_start $$$$):$$gs_f"; export FLEET_HEAVY_SLOT; fi;
 
 # The test/build base. Matches requires-python (>=3.14) and .luxlint.toml [python].target,
@@ -691,7 +715,7 @@ test: ## pytest against the INSTALLED package (canonical config), then the cover
 # Both targets fire on their own via the committed git hooks in hooks/ (core.hooksPath,
 # installed by `luxlint --emit-hooks | sh`): pre-commit runs gitleaks-staged, pre-push runs
 # gitleaks. That is the belt; `make check` is the braces.
-# luxarch:gitleaks asset v28 - DO NOT edit this marker line; it is how repo.emitted_assets_current knows your copy is current. Re-emit with `luxarch --emit gitleaks`.
+# luxarch:gitleaks asset v29 - DO NOT edit this marker line; it is how repo.emitted_assets_current knows your copy is current. Re-emit with `luxarch --emit gitleaks`.
 # ── The privacy gate: EVERY surface a commit publishes ──────────────────────────────────────────
 # Emitted by `luxarch --emit gitleaks`. Drop in verbatim.
 #
@@ -820,7 +844,10 @@ unexport gitleaks_q gitleaks_pair gitleaks_named gitleaks_declared
 # bytes stripped. Paths are bytes end to end. `builds` asks make which `docker build` / `buildx build`
 # each target of each makefile git lists runs, and prints `B <context> <Dockerfile>` for each (`N <dir>
 # <Dockerfile>` for a named `--build-context`), repo-relative, and `U <Dockerfile>` for one whose
-# context it cannot read (an empty Dockerfile when that cannot be read either). make never sees the
+# context it cannot read (an empty Dockerfile when that cannot be read either), and `S <Dockerfile>` for
+# one the image block (v31) builds in its commit copy, after the `cd GITLEAKS-COMMIT-SNAPSHOT` its
+# `export_tree` prints under this dry run: that build sends only committed bytes, which history holds,
+# so it adds no working-tree read (a directory of that name in the checkout is read as a directory). make never sees the
 # repo's makefiles: it reads a mirror in which each is a rewritten copy (the MAKE variable renamed, `+`
 # prefixes dropped, so no recipe line runs under `-n`; every file make's MAKEFILE_LIST names, whatever
 # its name, and none it reads from outside the mirror) and every other entry links to the checkout,
@@ -950,6 +977,8 @@ elif mode == "builds":
     vf = set("-t --tag --target -f --file --platform --build-arg --output -o --label --cache-from --cache-to --secret --ssh --progress --builder --iidfile --metadata-file --network --build-context --shm-size --add-host --allow --annotation --attest --sbom --provenance --call --cgroup-parent --ulimit --memory -m --memory-swap --cpu-shares -c --cpu-period --cpu-quota --cpuset-cpus --cpuset-mems --isolation --security-opt --label-file --policy".split())
     gv = set("-H --host --context -c --config -l --log-level --tlscacert --tlscert --tlskey".split())
     found = set()
+    # the image block's commit copy (v29): its builds send only committed bytes
+    snap, incopy = "GITLEAKS-COMMIT-SNAPSHOT", "\0copy"
     def rel_of(p, cwd):
         if p.startswith("/"):
             for pre in (wr, top):
@@ -995,6 +1024,9 @@ elif mode == "builds":
         if df == "-" or (len(pos) == 1 and ("://" in pos[0] or pos[0].startswith("git@"))):
             return True
         spelled = df if df is not None else posixpath.join(pos[0], "Dockerfile") if len(pos) == 1 else ""
+        if cwd == incopy:
+            found.add(("S", posixpath.normpath(spelled) if spelled else ""))
+            return True
         if bad(spelled):
             key = ""
         elif cwd is None:
@@ -1086,6 +1118,10 @@ elif mode == "builds":
             if not out:
                 return cur
             if out[0] == "cd":
+                if out[1:] == [snap] and cur not in (None, incopy) and not os.path.lexists(os.path.join(wr, cur, snap)):
+                    return incopy
+                if cur == incopy and len(out) == 2 and not out[1].startswith("/"):
+                    return incopy
                 if len(out) == 2 and not bad(out[1]) and cur is not None:
                     return rel_of(out[1], cur)
                 return None
@@ -1691,7 +1727,8 @@ gitleaks: ## secret scan over FULL HISTORY, what an image build sends, + the com
 	@# contexts are each judged. One no recipe builds is read at its own directory, the context a build
 	@# of that directory gives it. One a recipe builds from a context it cannot read (a shell variable,
 	@# a `cd` to one, stdin), or a build command it cannot read at all, is read at its own directory and
-	@# at the checkout root, beside the contexts it can. A context outside the checkout is
+	@# at the checkout root, beside the contexts it can. A build the image block (v31) runs in its copy
+	@# of the commit sends only committed bytes, which history holds: it adds no read. A context outside the checkout is
 	@# refused. With no Dockerfile and no declared build, the untracked files git would add and the
 	@# files changed against HEAD (staged included) are read instead: one commit puts them in history.
 	@# What is sent is copied out and scanned by path, NULs stripped as the binary pass does. git reads

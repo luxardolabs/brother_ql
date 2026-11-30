@@ -3,7 +3,7 @@ name: adversarial
 description: Attack a change before calling it done — an independent agent that did not write the change tries to make it wrong (security, tenant isolation, data integrity, money, the real stack), reproduces each break as a failing test or a probe, and the author fixes every confirmed break and commits the test. Run it from /wrap-up for any change touching auth, tenancy, data writes or migrations, money, secrets or personal data, deploys, or a guard-red fix.
 ---
 
-<!-- luxarch:adversarial-skill asset v10 - DO NOT edit this marker line; it is how repo.emitted_assets_current knows your copy is current. Re-emit with `luxarch --emit adversarial-skill`. -->
+<!-- luxarch:adversarial-skill asset v12 - DO NOT edit this marker line; it is how repo.emitted_assets_current knows your copy is current. Re-emit with `luxarch --emit adversarial-skill`. -->
 
 # Adversarial pass
 
@@ -106,27 +106,35 @@ A build, release or deploy recipe runs on the operator's machine with the operat
 
 A finding must also be **real**: an input that a real user, repo or environment produces, not a shape built only to break the code. Every defect a real user, repo or environment hits is in scope, and it is fixed. A finding that needs what this section rules out (control of the operator's machine, or a recipe attacked for anything but an accident) is listed under NOT IN SCOPE, one line each: it needs no flaw in the change, so the change has nothing to fix.
 
+**Weigh every finding by the app's scale** (ADR-009, `docs/adrs/009-an-attack-is-proportional.md`). The repo states it once, in `.adversarial-audit.toml`: `[profile] scale = { users = <how many people use it>, concurrent_writers = <how many change the same records at once> }`. Where it is missing, write it from the repo's own docs before attacking (one line; the owner corrects it if it is wrong; never ask). A finding is **LOW-LIKELIHOOD** when its trigger needs more honest users acting at once than `concurrent_writers`, or two or more independent unlikely events together (an exact count of uploads landing between two reads, a crash at one chosen instruction). A LOW-LIKELIHOOD finding is recorded in the report with its reproduction, and is not fixed, not re-attacked and not put to the owner. What ONE malicious user, tenant or caller can do alone is never discounted: authentication, authorization, tenant isolation, money, secrets and data loss keep full weight at any scale.
+
+**An operator procedure is attacked for what it says, run once as written** (ADR-009, `docs/adrs/009-an-attack-is-proportional.md`). An attack on a documented operator procedure (a backup, a restore, a major upgrade, a migration, a deploy or rollback step, a one-off script) checks only that the procedure, run as documented by one operator, does what it says: a wrong flag, a missing step, a precondition it does not check, a result it never verifies. Concurrent operators, the operator's own misuse (running it other than as documented), and concurrency the database or platform already guarantees (pg_dump's single consistent snapshot, a transaction's isolation) are NOT IN SCOPE, one line each in the report.
+
+**Every round has a budget** (ADR-009, `docs/adrs/009-an-attack-is-proportional.md`). One attacker per round, with a time box of **45 minutes of attack work**. Before reproducing anything, the attacker lists every finding it suspects and ranks each by its likelihood at the app's scale, what one malicious user can do alone first, then reproduces them in that order. A finding it did not reach inside the box is listed as NOT REACHED with its rank, and is not chased: not by that attacker, and not by a later round.
+
 ## 1. Scope the change
 
 `git diff --stat <base>..HEAD` (the base is where this work started). List each changed **behaviour** in one line: what it now does, for whom, with what input. That list is the attack surface.
 
 **What the guards emit or prescribe is not the change, and is not attacked** (`luxarch --doc FLEET-ADVERSARIAL-TESTING-STANDARD`, "What is attacked"). List it as NOT THE CHANGE, one line per region, with its source:
 
-- every region carrying an emitted-asset marker: a skill, hook, Makefile block, CLAUDE.md block or file that luxarch, luxlint or luxios emitted or installed (a pin bump's re-emitted assets are all of these). List the changed files that carry one:
+- every region carrying an emitted-asset marker, **anywhere in the repo, whether or not the change touched it**: a skill, hook, Makefile block (the image block, smoke, prod-deploy, test block, guard-run), CLAUDE.md block or file that luxarch, luxlint or luxios emitted or installed (a pin bump's re-emitted assets are all of these). An attacker follows the change into code it calls and runs through, so an emitted block the change only uses is excluded too. List every one:
 
   ```sh
-  git diff --name-only <base>..HEAD | xargs -r git grep -nE '(luxarch|luxios):[a-z0-9-]+ ([a-z]+ )?v[0-9]+ (-|—) (DO NOT edit|emitted asset)|^# luxlint: REQUIRED' HEAD --
+  git grep -nE '(luxarch|luxios):[a-z0-9-]+ ([a-z]+ )?v[0-9]+ (-|—) (DO NOT edit|emitted asset)|^# luxlint: REQUIRED' HEAD --
   ```
 
   The region is the whole file for a file asset, and the block from its marker through the asset's last line (as `luxarch --emit <name>` prints it) for a block. Its `EDIT THIS` regions, and an asset emitted once as "yours", are this repo's code and stay in the change;
 
-- every snippet copied word for word from a playbook remedy or a rule's fix text (a compose `x-logging` block from a playbook, a role-dispatch `ENTRYPOINT` from a rule's fix text), named with its `--playbook <slug>` or rule id.
+- every snippet copied word for word from a playbook remedy or a rule's fix text (a compose `x-logging` block from a playbook, a role-dispatch `ENTRYPOINT` from a rule's fix text), named with its `--playbook <slug>` or rule id;
+
+- the per-app nginx config where it follows `luxarch --doc FLEET-BUILD-DEPLOY-STANDARD` ("Per-app nginx": a pass-through proxy whose `/health`, `/docs`, `/openapi.json` and `/` each `proxy_pass` to the app; "Trusted hosts": the `default_server` catch-all returning 444, or 400 behind another proxy). Name the file and the section it follows. Only a line the standard does not prescribe (an extra `location`, a header, a rate limit the repo added) is the repo's code.
 
 What the change does with that text (where it is wired, what values fill its `EDIT THIS` regions, the code beside it) is still the change, and is attacked.
 
 ## 2. Spawn the attacker
 
-Use the Agent tool with a **general-purpose** agent, on the strongest model (the session's own; never a cheaper tier for this). **Launch it with the session inside the attacked issue's worktree, and do not leave that worktree until it reports.** A subagent runs in the session's current worktree, not the one its brief names: once the session enters another worktree, Claude Code refuses every command the attacker runs against its own, and the round comes back with nothing run. Run it in the background only if your other work is in that same worktree. For a change to authentication, authorization, tenant isolation or money, spawn **two** attackers in parallel that share nothing; act on the union of their findings, and record how many each found and how many they shared. The prompt, filled in:
+Use the Agent tool with a **general-purpose** agent, on the strongest model (the session's own; never a cheaper tier for this). **Launch it with the session inside the attacked issue's worktree, and do not leave that worktree until it reports.** A subagent runs in the session's current worktree, not the one its brief names: once the session enters another worktree, Claude Code refuses every command the attacker runs against its own, and the round comes back with nothing run. Run it in the background only if your other work is in that same worktree. Spawn **one** attacker per round, with a time box of **45 minutes of attack work** (step 0, "Every round has a budget"; ADR-009): at the box, it reports what it reproduced and lists the rest as NOT REACHED. A change to authentication, authorization, tenant isolation or money gets its second look as a second round (step 4), never as a second attacker in the same round. The prompt, filled in:
 
 ```
 You are attacking a change in <repo> that you did not write. Your job is to make it WRONG.
@@ -136,9 +144,11 @@ THE CHANGE: <base>..HEAD (`git diff <base>..HEAD`). Changed behaviours:
 
 NOT THE CHANGE (the guards emit or prescribe this text; do not attack it):
 <the NOT THE CHANGE list from step 1, one region per line with its source>
-Attack how the change uses this text, never the text itself. A real defect you find inside one of
-these regions is a GUARD DEFECT: report it under that heading, with its reproduction, and propose no
-local patch and no replacement mechanism; the author escalates it to the guard's maintainer.
+Attack how the change uses this text, never the text itself. Do not read these regions looking for
+defects, and do not spend a probe on them: they are excluded even where the change calls them or runs
+through them. A real defect you hit inside one while attacking the change is a GUARD DEFECT: report
+it under that heading, with its one reproduction, and go back to the change; propose no local patch
+and no replacement mechanism; the author escalates it to the guard's maintainer.
 
 For each behaviour, ask how a realistic input, state or environment makes it do the wrong thing, and
 REPRODUCE it. The attacker you play has none of the operator's access: a user, another tenant, an API
@@ -156,6 +166,19 @@ produces count. Attack in this order:
 4. the real stack: a service the test stack does not run (cache, queue, proxy), the production image,
    a standalone entry point that skips app.main's imports, a config default that differs in prod;
 5. everything else in the behaviour list.
+
+THE APP'S SCALE: <users and concurrent_writers from [profile].scale>. A finding whose trigger needs more honest
+users acting at once than that, or two or more independent unlikely events together, is LOW-LIKELIHOOD:
+report it under that heading and do not chase it. What one malicious user can do alone is never discounted.
+
+OPERATOR PROCEDURES: a backup, restore, upgrade, migration, deploy or rollback step or one-off script is
+attacked only for doing what it says when one operator runs it as documented; concurrent operators, the
+operator's own misuse and concurrency the database already guarantees (a pg_dump snapshot, a transaction's
+isolation) are NOT IN SCOPE.
+
+BUDGET: 45 minutes of attack work. Before reproducing anything, list every finding you suspect, ranked by
+its likelihood at the app's scale (what one malicious user can do alone first), and reproduce them in that
+order. What you do not reach inside the box goes under NOT REACHED with its rank; do not chase it.
 
 EVIDENCE BAR: a finding counts only when reproduced, as a failing test committed nowhere yet or as a
 probe against the dev stack with its output. A test is `tests/test_adversarial_<topic>.py`, run with
@@ -202,10 +225,11 @@ worktree root: no `git -C <path>`, no `cd` elsewhere, no path computed at run ti
 `$(...)`); write files with the file tool. A command the session or a hook refuses is INCONCLUSIVE,
 naming the refusal, never a pass.
 
-REPORT: a table of CONFIRMED findings, most severe first: behaviour, what goes wrong, the reproducing
+REPORT: a table of CONFIRMED findings (above the scale bar), most severe first: behaviour, what goes wrong, the reproducing
 test or probe, the one-line fix. Then GUARD DEFECTS: findings inside a NOT THE CHANGE region, each with its
 region, its reproduction and no fix. Then INCONCLUSIVE ones with what stopped you. Then UNREPRODUCED ones
-with the reason. Then NOT IN SCOPE: findings outside the attacker above, one line each. Then what you did not attack. Then every host your scripts connected to, read from the scripts and their output.
+with the reason. Then NOT IN SCOPE: findings outside the attacker above, one line each. Then NOT REACHED: the ranked findings the
+box did not reach, one line each. Then what you did not attack. Then every host your scripts connected to, read from the scripts and their output.
 ```
 
 In a re-attack round (step 4), add to the prompt: `ALREADY FOUND AND FIXED (do not re-report these shapes): <one line per earlier finding>. Attack the fixes themselves and anything they made reachable.`
@@ -213,16 +237,18 @@ In a re-attack round (step 4), add to the prompt: `ALREADY FOUND AND FIXED (do n
 ## 3. Act on the report
 
 - **Merge duplicates first.** Two findings with the same reproduction and the same failing line are one finding, whatever their titles say: fix and test it once.
+- **LOW-LIKELIHOOD findings (step 0) are recorded, not fixed**: one line each in your report with the reproduction, no fix, no re-attack, no owner question.
 - **Every CONFIRMED finding is fixed in this work**, and its reproducing test is moved into the suite and committed. Run it against the code without the fix first and record its failing line (`/wrap-up` step 2).
 - A finding whose fix is genuinely the owner's call (scope the owner set, money, data semantics) is one question to the owner, asked now (`luxarch --doc FLEET-AGENT-CONDUCT-STANDARD`, "Asking the owner"). The change waits on the answer, and the red stays red until it is decided.
 - **A finding in what a guard emits or prescribes is a `/escalate`, never a local fix.** That is every GUARD DEFECT, and any finding inside a NOT THE CHANGE region (step 1): an emitted asset, or text copied word for word from a playbook remedy or a rule's fix text. Never patch that text, and never replace it with a mechanism of your own: the escalation carries the reproduction, and the text stays as the guard ships it while it is open.
 - **INCONCLUSIVE stays open.** Uncertainty never clears a finding: re-run that attack yourself, removing what stopped the attacker, until it reproduces (then it is CONFIRMED and fixed) or runs clean against a passing control. It never counts toward a clean pass.
 - **UNREPRODUCED is probed again, by you.** Each UNREPRODUCED suspicion is re-probed by the author with the attacker's reason in hand, until it reproduces (then it is CONFIRMED and fixed) or the probe shows it is not a defect, with that probe and its control in your report. A guess is never fixed without a reproduction, and never left unprobed.
 - NOT IN SCOPE findings (step 0) get one line each in your report: they need no flaw in the change.
+- **NOT REACHED findings are recorded, not chased**: one line each with its rank, no probe of your own, no re-attack.
 
 ## 4. Attack the fixes: a fresh attacker each round, until a round is clean
 
-The fixes are new code, and nobody has attacked them. When round 1 confirmed anything, spawn a **new** attacker (a new agent, never the round-1 one continued) on the change as it now stands, with the earlier findings listed as already fixed (step 2). Act on its report as in step 3. **Repeat until a round confirms nothing**: a round that finds nothing ends the loop. If round 3 still confirms findings, the design is not converging: stop patching it. Ask the owner ONE question before building anything else: the round counts and a simpler design, in one line, that still does everything the change was asked to do (the hard part included; a design that drops it is not simpler, it is smaller). Build it on the owner's answer, and attack it from round 1. **When the change clears a guard red, the simpler design is the guard's prescribed form**: the rule's fix text or its playbook's remedy, applied word for word. Where that form does not fit, the answer is a `/escalate` (`Kind: remedy-fails`), not a question. Never a new design of your own, and never a new dependency added to defend one.
+The fixes are new code, and nobody has attacked them. When round 1 confirmed anything, spawn a **new** attacker (a new agent, never the round-1 one continued) on the change as it now stands, with the earlier findings listed as already fixed (step 2). Act on its report as in step 3. **Repeat until a round confirms nothing**: a round that finds nothing ends the loop. Only findings above the scale bar count. **Round 3 is the last round.** Fix what round 3 confirms, in one pass with its tests, and land: no round 4, and no design question to the owner. A loop that keeps finding new shapes in what a change credits is reading custom code (ADR-008, `docs/adrs/008-canonical-or-red.md`): narrow it to the fleet's form in that pass. The owner is asked only an ask-class decision (scope, money, a delete), never how complex the fix is. **When the change clears a guard red, the simpler design is the guard's prescribed form**: the rule's fix text or its playbook's remedy, applied word for word. Where that form does not fit, the answer is a `/escalate` (`Kind: remedy-fails`), not a question. Never a new design of your own, and never a new dependency added to defend one.
 
 **Nothing confirmed is left.** Every confirmed finding is fixed, with its test, before the change lands. None ships as a stated limit, a follow-up issue or a line in a close summary (`luxarch --doc FLEET-AGENT-CONDUCT-STANDARD`, "Work what you find; never defer it").
 
@@ -232,4 +258,4 @@ The fixes are new code, and nobody has attacked them. When round 1 confirmed any
 
 ## 5. Evidence
 
-Per round: the CONFIRMED, INCONCLUSIVE and UNREPRODUCED counts (and, with two attackers, each one's count and the overlap). Each confirmed finding's test name with its fail-then-pass lines, each UNREPRODUCED suspicion's re-probe and its outcome, how the loop ended (a clean round, or the simpler design the owner approved after round 3, with its own rounds), and any escalation filed or owner question asked, by key. `/wrap-up` quotes this.
+Per round: the CONFIRMED, INCONCLUSIVE, UNREPRODUCED and NOT REACHED counts. Each confirmed finding's test name with its fail-then-pass lines, each UNREPRODUCED suspicion's re-probe and its outcome, how the loop ended (a clean round, or the simpler design the owner approved after round 3, with its own rounds), and any escalation filed or owner question asked, by key. `/wrap-up` quotes this.

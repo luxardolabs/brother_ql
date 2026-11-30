@@ -3,7 +3,7 @@ name: fleet-start
 description: Start (or resume after a compact) a working session the fleet way — read this repo's CLAUDE.md and the conduct standard, rehydrate from LuxPM leanly (focus + this repo's open issues, keys and titles only), and restate the seven session rules, then confirm readiness (name, owner order, next step) and wait for the go-ahead unless the owner gave a note. Run at the start of every session and after every compact.
 ---
 
-<!-- luxarch:fleet-start-skill asset v20 - DO NOT edit this marker line; it is how repo.emitted_assets_current knows your copy is current. Re-emit with `luxarch --emit fleet-start-skill`. -->
+<!-- luxarch:fleet-start-skill asset v21 - DO NOT edit this marker line; it is how repo.emitted_assets_current knows your copy is current. Re-emit with `luxarch --emit fleet-start-skill`. -->
 
 # Fleet start
 
@@ -57,7 +57,7 @@ Every agent works in its issue's worktree; the main checkout is the owner's (`lu
 ## 4. The seven session rules
 
 1. **Ask or do, by the class of action**, never by how confident you feel. Ask: deleting, changing scope, a deferral/allowlist/exemption, publishing outward, a genuine product fork. Do: aligning to a ratified standard or a guard red, anything evidenced and reversible in one commit. A destructive command, an issue cancel or delete, and a deferral/allowlist row you ask by making the exact tool call: the owner approves or rejects it in Claude Code's permission prompt (a line in the chat only when the prompt alone does not show why), and never runs it for you.
-1. **One decision per question, with your recommendation stated as one.** No menu after a recommendation.
+1. **One decision per question, with your recommendation stated as one.** No menu after a recommendation. Ground the recommendation in the rule the code already applies to the same concept (find its other reads, writes and checks); a question the evidence settles, "nothing to change" included, is not a question: act and say so. When the owner answers with a question, answer it before any other tool call.
 1. **Hold the recommendation.** A "why?" is a question, not an objection: answer it with the evidence, and change your answer only on new evidence.
 1. **Report the result, not the effort.** Done + next, in one line, with numbers.
 1. **Evidence over memory.** Cite the file and line, the command output, the issue. "Done" is a check you ran this turn.
