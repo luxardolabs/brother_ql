@@ -4,6 +4,57 @@ All notable changes to brother_ql. This is a **library**, so it is [SemVer](http
 
 Each released version is anchored by an annotated `v<VERSION>` git tag and a matching GitHub Release carrying that version's notes.
 
+## 3.0.0 — 2026-11-30
+
+An adversarial pass over the whole inherited library (BROTHERQL-63). Untrusted images are bounded in memory and opened only as the listed formats. Jobs that printed wrong now print right. Override files and `convert()` options are checked strictly.
+
+### Breaking
+
+What used to be accepted and is now a `ValueError`. To upgrade, pass real `True`/`False` flags, fix any override file the loader now refuses, and expect a `ValueError` for an image the label cannot print:
+
+- **`convert()` options are checked** (BROTHERQL-63):
+  - `dither`, `compress`, `red`, `dpi_600` and `hq` take `True` or `False` only. A string `"false"` used to be read as on.
+  - `rotate` takes `'auto'`, 0, 90, 180 or 270, as a number or as text (`'90'`).
+  - `offset_x` must be a whole number.
+  - `threshold` must be 0-100.
+  - A label wider than the model's head is refused before the image is read.
+- **Label and model JSON override files are validated whole** (BROTHERQL-63):
+  - Refused: an unknown key (`comment` is allowed), a dot count outside 0-65535, millimetres outside (0, 255\], a flag that is not a JSON boolean, a positioning setting outside the five the bundled file uses, and an unknown label kind.
+  - A refused file applies none of its entries, and the error names the entry and what is wrong.
+  - `register_model` refuses a non-canonical name.
+- **Images** (BROTHERQL-63):
+  - A path opens only as PNG, JPEG (MPO included), GIF, BMP, TIFF, WebP or PPM (`IMAGE_FORMATS`). A `.png` holding PostScript is no longer rendered through Ghostscript.
+  - An empty image is refused, and so is an image in Pillow's decompression-bomb zone.
+  - A die-cut image larger than the label can print is refused.
+  - On endless labels, an image wider than 1,048,576 px (`BAND_PIXELS`) or longer than the model's maximum is refused.
+
+### Features
+
+- `convert()` takes a lone image or path as a one-page job (BROTHERQL-63).
+
+### Fixes
+
+All in BROTHERQL-63:
+
+- Transparency and colour: a palette image's transparent index, a tRNS colour key (1-bit, 8-bit and 16-bit) and alpha (LA, PA, RGBA, La) now print as background, not ink. CMYK margins no longer fill with ink.
+- Grayscale depth: 16-bit grayscale is scaled, not clipped to white. A float image in 0-1 prints, and so does one with a NaN or infinite pixel.
+- Images wider than an endless label are prepared and resampled a band of rows at a time, so memory stays bounded. Thin lines survive the shrink.
+- EXIF orientation is applied to images the library opens.
+- A truncated or corrupt upload is a `ValueError`, opened as a path or lazily by the caller.
+- 600 DPI on a model without expanded mode no longer doubles the length.
+- An empty image list no longer makes a job with no page.
+- Compression no longer leaks into the next job on a reused raster.
+- The raster is built in a bytearray: a 60-page job no longer takes 13 times as long as a 20-page one.
+- A label's `restricted_to_models` matches any spelling of the model, and `enums.PrinterModel` names PT-P900W.
+
+### Release actions
+
+- BROTHERQL-63: tell consumers that label and model JSON files and `convert()` options are now checked strictly, and that very wide or long images are refused with a `ValueError` (the Breaking section above, which this entry is).
+
+### Infra / Ops
+
+- Fleet guards at luxarch 0.378.0 (BROTHERQL-64, -65), with every emitted asset and the hooks re-emitted.
+
 ## 2.1.0 — 2026-11-28
 
 Print N copies of a label as one job with a single cut after the last label, so the labels stay joined on the roll.
