@@ -1,0 +1,1 @@
+Breaking, tell consumers: `PrinterModel.has_600_dpi` is removed, and a model override file that still sets `has_600_dpi` is refused as an unknown key; delete that key. 600 DPI is available on every model with `has_expanded_mode`, which `brother-ql models` now lists as `600dpi`.

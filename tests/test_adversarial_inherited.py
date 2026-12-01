@@ -138,8 +138,8 @@ def test_empty_image_list_is_refused():
         convert(BrotherQLRaster("QL-810W"), [], "62")
 
 
-def test_600dpi_on_a_model_without_600dpi_is_refused():
-    # QL-500: has_600_dpi false, no expanded mode, so ESC i K is never sent but the
+def test_600dpi_on_a_model_without_expanded_mode_is_refused():
+    # QL-500: no expanded mode, so ESC i K is never sent but the
     # rows are still doubled: 542 rows for a 271-row die-cut label.
     with pytest.raises((ValueError, BrotherQLError)):
         convert(

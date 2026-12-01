@@ -42,7 +42,6 @@ _FLAG_FIELDS = (
     "has_expanded_mode",
     "has_compression",
     "has_two_color",
-    "has_600_dpi",
 )
 
 
@@ -61,7 +60,6 @@ class PrinterModel:
     has_expanded_mode: bool = True
     has_compression: bool = True
     has_two_color: bool = False
-    has_600_dpi: bool = False
 
     # Positioning overrides (optional)
     positioning: dict[str, dict[str, int]] | None = None
@@ -153,7 +151,6 @@ def _spec_from_json(
         has_expanded_mode=fields.get("has_expanded_mode", True),
         has_compression=fields.get("has_compression", True),
         has_two_color=fields.get("has_two_color", False),
-        has_600_dpi=fields.get("has_600_dpi", False),
         positioning=fields.get("positioning"),
     )
 

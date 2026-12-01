@@ -164,7 +164,7 @@ def models_cmd() -> None:
             name
             for name, enabled in (
                 ("two-color", spec.has_two_color),
-                ("600dpi", spec.has_600_dpi),
+                ("600dpi", spec.has_expanded_mode),
                 ("cutting", spec.has_cutting),
                 ("compression", spec.has_compression),
             )

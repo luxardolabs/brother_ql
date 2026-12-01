@@ -8,8 +8,7 @@
     "has_mode_setting": false,
     "has_expanded_mode": false,
     "has_compression": false,
-    "has_two_color": false,
-    "has_600_dpi": false
+    "has_two_color": false
   },
   "QL-550": {
     "name": "QL-550",
@@ -20,8 +19,7 @@
     "has_mode_setting": false,
     "has_expanded_mode": true,
     "has_compression": false,
-    "has_two_color": false,
-    "has_600_dpi": false
+    "has_two_color": false
   },
   "QL-560": {
     "name": "QL-560",
@@ -32,8 +30,7 @@
     "has_mode_setting": false,
     "has_expanded_mode": true,
     "has_compression": false,
-    "has_two_color": false,
-    "has_600_dpi": false
+    "has_two_color": false
   },
   "QL-570": {
     "name": "QL-570",
@@ -44,8 +41,7 @@
     "has_mode_setting": false,
     "has_expanded_mode": true,
     "has_compression": false,
-    "has_two_color": false,
-    "has_600_dpi": false
+    "has_two_color": false
   },
   "QL-580N": {
     "name": "QL-580N",
@@ -56,8 +52,7 @@
     "has_mode_setting": true,
     "has_expanded_mode": true,
     "has_compression": true,
-    "has_two_color": false,
-    "has_600_dpi": false
+    "has_two_color": false
   },
   "QL-650TD": {
     "name": "QL-650TD",
@@ -68,8 +63,7 @@
     "has_mode_setting": true,
     "has_expanded_mode": true,
     "has_compression": true,
-    "has_two_color": false,
-    "has_600_dpi": false
+    "has_two_color": false
   },
   "QL-700": {
     "name": "QL-700",
@@ -80,8 +74,7 @@
     "has_mode_setting": false,
     "has_expanded_mode": true,
     "has_compression": false,
-    "has_two_color": false,
-    "has_600_dpi": false
+    "has_two_color": false
   },
   "QL-710W": {
     "name": "QL-710W",
@@ -92,8 +85,7 @@
     "has_mode_setting": true,
     "has_expanded_mode": true,
     "has_compression": true,
-    "has_two_color": false,
-    "has_600_dpi": false
+    "has_two_color": false
   },
   "QL-720NW": {
     "name": "QL-720NW",
@@ -104,8 +96,7 @@
     "has_mode_setting": true,
     "has_expanded_mode": true,
     "has_compression": true,
-    "has_two_color": false,
-    "has_600_dpi": false
+    "has_two_color": false
   },
   "QL-800": {
     "name": "QL-800",
@@ -116,8 +107,7 @@
     "has_mode_setting": true,
     "has_expanded_mode": true,
     "has_compression": false,
-    "has_two_color": true,
-    "has_600_dpi": false
+    "has_two_color": true
   },
   "QL-810W": {
     "name": "QL-810W",
@@ -129,7 +119,6 @@
     "has_expanded_mode": true,
     "has_compression": true,
     "has_two_color": true,
-    "has_600_dpi": false,
     "positioning": {
       "23x23": {
         "standard_position": 450,
@@ -150,8 +139,7 @@
     "has_mode_setting": true,
     "has_expanded_mode": true,
     "has_compression": true,
-    "has_two_color": true,
-    "has_600_dpi": false
+    "has_two_color": true
   },
   "QL-1050": {
     "name": "QL-1050",
@@ -162,8 +150,7 @@
     "has_mode_setting": true,
     "has_expanded_mode": true,
     "has_compression": true,
-    "has_two_color": false,
-    "has_600_dpi": false
+    "has_two_color": false
   },
   "QL-1060N": {
     "name": "QL-1060N",
@@ -174,8 +161,7 @@
     "has_mode_setting": true,
     "has_expanded_mode": true,
     "has_compression": true,
-    "has_two_color": false,
-    "has_600_dpi": false
+    "has_two_color": false
   },
   "PT-P750W": {
     "name": "PT-P750W",
@@ -186,8 +172,7 @@
     "has_mode_setting": true,
     "has_expanded_mode": true,
     "has_compression": true,
-    "has_two_color": false,
-    "has_600_dpi": false
+    "has_two_color": false
   },
   "PT-P900W": {
     "name": "PT-P900W",
@@ -198,7 +183,6 @@
     "has_mode_setting": true,
     "has_expanded_mode": true,
     "has_compression": true,
-    "has_two_color": false,
-    "has_600_dpi": false
+    "has_two_color": false
   }
 }
