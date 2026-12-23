@@ -1,0 +1,4 @@
+# How many people use brother_ql and how many print at once: an attack weighs each finding by it.
+# A library and CLI one operator runs against one label printer; it holds no shared records.
+[profile]
+scale = { users = 10, concurrent_writers = 1 }
