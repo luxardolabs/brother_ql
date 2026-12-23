@@ -69,7 +69,8 @@ def test_the_pinned_build_set_hashes_every_requirement():
 def test_the_suite_skips_without_a_registry_and_runs_capped():
     first = recipe("test")[0]
     assert "$(SKIP_NO_REGISTRY); D=" in first
-    assert "docker run --rm $(guard_caps)" in first
+    # The wheel's container and the suite's own.
+    assert first.count("docker run --rm $(guard_caps)") == 2
 
 
 def test_the_suite_names_a_kill_at_its_cap():
@@ -349,6 +350,7 @@ def test_the_version_check_fails_when_it_cannot_pull_or_read_latest():
     assert "|| true" not in text
     branch = text[text.index('if [ -z "$$latest" ]') :]
     assert "rc=1" in branch[: branch.index("elif")]
+    assert text.rstrip().endswith("exit $$rc")
 
 
 def test_release_reds_stops_on_a_guard_without_a_verdict():

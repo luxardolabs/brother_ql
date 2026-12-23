@@ -23,7 +23,8 @@ app  = "src/brother_ql"
 # default. It is an opt-out of rules that are not running, not a deferral of a red.
 [observability]
 added = "2026-09-13"
-exempt_reason = "library with no telemetry surface: it ships no service, route, or scheduled job, emits no traces or metrics, and neither src/brother_ql nor [project].dependencies references opentelemetry/prometheus/statsd — spans belong to the application that imports it"
+reviewed = "2026-12-23"
+exempt_reason = "library with no telemetry surface: it ships no service, route, or scheduled job, emits no traces or metrics, and at 57a69d5 neither src/brother_ql nor [project].dependencies (click, packbits, Pillow) references opentelemetry/prometheus/statsd — spans belong to the application that imports it"
 
 # No [shared] — brother_ql is a single self-contained package with no bind-mounted SSOT,
 # so there are no 0-byte placeholders to overlay. Not declaring [shared] IS the "no overlay"
