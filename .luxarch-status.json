@@ -385,15 +385,15 @@
       },
       {
         "rule": "repo.guard_images_run_through_guard_run",
-        "status": "FAIL",
+        "status": "PASS",
         "since": "0.389.0",
-        "violations": 1,
+        "violations": 0,
         "crashed": false,
         "deferred": false,
         "inert": false,
         "inert_reason": "",
         "unjudged": [],
-        "fix": "Run the guard as the guard-run block does: `@$(GUARD_RUN) $(LUXLINT)` (lint), `@$(GUARD_RUN) $(LUXLINT) --mypy`, `@$(GUARD_RUN) $(LUXARCH)`, `@$(GUARD_RUN) $(LUXAUDIT)`, with the guard's own arguments after the image (`@$(GUARD_RUN) $(LUXLINT) --format`). `$(GUARD_RUN)` already mounts the checkout at /repo, caps the container at HEAVY_MEMORY and labels it for the land queue; drop the recipe's own `docker run --rm -v \u2026` words. Paste the block above the recipes with `luxarch --emit guard-run` when the Makefile has none. A `guard-version-check` recipe is the emitted block: `luxarch --emit guard-version-check --update Makefile` puts it in place of a hand-written one. See --doc FLEET-MAKEFILE-STANDARD (the guard-run block) and --playbook guard-run.",
+        "fix": "",
         "example": ""
       },
       {
@@ -515,26 +515,26 @@
       },
       {
         "rule": "repo.luxpm_receipt_current",
-        "status": "FAIL",
+        "status": "PASS",
         "since": "0.211.0",
-        "violations": 1,
+        "violations": 0,
         "crashed": false,
         "deferred": false,
         "inert": false,
         "inert_reason": "",
         "unjudged": [],
-        "fix": "re-issue it and commit the text VERBATIM: `luxpm_issue_sync_receipt` for this project, written to `.luxpm-receipt`. Editing any byte invalidates the signature, which is the point \u2014 the counts are the TRACKER's statement, not the repo's. If it names a different repository_url it was copied from a sibling and attests nothing about this one.",
+        "fix": "",
         "example": ""
       },
       {
         "rule": "repo.luxpm_backlog_triaged",
-        "status": "INERT",
+        "status": "PASS",
         "since": "0.252.0",
         "violations": 0,
         "crashed": false,
         "deferred": false,
-        "inert": true,
-        "inert_reason": "`.luxpm-receipt` is stale or undated (issued 2026-12-01T03:43:25+00:00) \u2014 the backlog counts are only trusted from a verified receipt (`repo.luxpm_receipt_current` says what to fix). NOT a clearance",
+        "inert": false,
+        "inert_reason": "",
         "unjudged": [],
         "fix": "",
         "example": ""
@@ -1295,20 +1295,20 @@
       }
     ],
     "summary": {
-      "PASS": 35,
-      "FAIL": 2,
+      "PASS": 38,
+      "FAIL": 0,
       "XFAIL": 0,
       "XPASS": 0,
-      "INERT": 54
+      "INERT": 53
     }
   },
   "summary": {
-    "PASS": 42,
-    "FAIL": 2,
+    "PASS": 45,
+    "FAIL": 0,
     "XFAIL": 0,
     "XPASS": 0,
-    "INERT": 54
+    "INERT": 53
   },
-  "commit": "57a69d50dfbd781c2bc3dfa25362d3da86edd89a",
-  "generated_at": "2026-12-23T08:02:44Z"
+  "commit": "168dd96b96447521b2e70ae8dfe522609c25a584",
+  "generated_at": "2026-12-23T08:18:36Z"
 }
