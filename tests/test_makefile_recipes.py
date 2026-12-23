@@ -71,6 +71,9 @@ def test_the_suite_skips_without_a_registry_and_runs_capped():
     assert "$(SKIP_NO_REGISTRY); D=" in first
     # The wheel's container and the suite's own.
     assert first.count("docker run --rm $(guard_caps)") == 2
+    assert "$(GUARD_RUN) -i $(LUXLINT_IMAGE) --coverage-ratchet <" in first
+    assert "[ $$rc -eq 0 ] || exit $$rc;" in first
+    assert first.rstrip().endswith("exit $$c")
 
 
 def test_the_suite_names_a_kill_at_its_cap():
@@ -363,6 +366,7 @@ def test_release_reds_stops_on_a_guard_without_a_verdict():
             f"rc=0; $(GUARD_RUN) $({guard.upper()}_IMAGE) --json > .{guard}-reds.json"
             f" || rc=$$?; judged {guard}"
         ) in text
+    assert text.rstrip().endswith("judged luxaudit")
 
 
 def test_the_commit_message_scan_is_phony():

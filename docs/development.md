@@ -14,23 +14,23 @@ make check    # the full gate, in canonical order
 
 The guards come from a private registry, so `make check` and `make release` need `LUX_REGISTRY` in `Makefile.local` and refuse without it, because a gate of skips has judged nothing. With it unset, `lint`, `mypy`, `test`, `arch`, `audit`, `format`, `status`, `honest`, `onboard-check` and `onboard-guards` run on their own skip with a message, `guard-version-check` compares the pins with the guard images loaded on the machine and fails when it finds none, and `gitleaks` and `gitleaks-staged` fail on the image name. Run the Makefile from its own directory or with `make -C <dir>`: `make -f <path>` from elsewhere is refused.
 
-| Target               | What it does                                                       |
-| -------------------- | ------------------------------------------------------------------ |
-| `make land-gate`     | the close-out gate: here it runs every leg `make check` does       |
-| `make onboard-check` | proves all three guards are wired and honest (not green)           |
-| `make lint`          | ruff + markdown + repo rules, canonical config                     |
-| `make mypy`          | mypy, canonical config, mount-only                                 |
-| `make test`          | pytest against the installed package                               |
-| `make arch`          | architecture conformance                                           |
-| `make audit`         | dependency CVEs against `requirements/audit.txt` and `build.txt`   |
-| `make gitleaks`      | secret scan over the full history                                  |
-| `make format`        | apply the canonical formatter (run before committing)              |
-| `make status`        | regenerate the committed guard-status files                        |
-| `make audit-lock`    | recompile `requirements/audit.txt` to the newest admitted releases |
-| `make build`         | build the sdist + wheel with the pinned build tools                |
-| `make build-lock`    | recompile `requirements/build.txt` (build + hatchling, hashed)     |
-| `make build-pins`    | check from make's own database that the build is pinned            |
-| `make release`       | the library release ritual — see [Releases](#releases)             |
+| Target               | What it does                                                        |
+| -------------------- | ------------------------------------------------------------------- |
+| `make land-gate`     | the close-out gate: `make check`, naming any leg it reuses or skips |
+| `make onboard-check` | proves all three guards are wired and honest (not green)            |
+| `make lint`          | ruff + markdown + repo rules, canonical config                      |
+| `make mypy`          | mypy, canonical config, mount-only                                  |
+| `make test`          | pytest against the installed package                                |
+| `make arch`          | architecture conformance                                            |
+| `make audit`         | dependency CVEs against `requirements/audit.txt` and `build.txt`    |
+| `make gitleaks`      | secret scan over the full history                                   |
+| `make format`        | apply the canonical formatter (run before committing)               |
+| `make status`        | regenerate the committed guard-status files                         |
+| `make audit-lock`    | recompile `requirements/audit.txt` to the newest admitted releases  |
+| `make build`         | build the sdist + wheel with the pinned build tools                 |
+| `make build-lock`    | recompile `requirements/build.txt` (build + hatchling, hashed)      |
+| `make build-pins`    | check from make's own database that the build is pinned             |
+| `make release`       | the library release ritual — see [Releases](#releases)              |
 
 `make help` lists them all.
 
