@@ -38,10 +38,15 @@ def definition(name):
 
 def test_recipes_mount_the_checkout_through_the_quoted_definition():
     assert definition("CHECKOUT") == "override CHECKOUT = '$(subst ','\\'',$(CURDIR))'"
-    for target in ("audit-lock", "format", "test"):
+    for target in ("audit-lock", "test"):
         text = "\n".join(recipe(target))
         assert '"$(CURDIR)"' not in text, target
         assert "$(CHECKOUT):/repo" in text, target
+    # The guard-run block mounts the checkout; the formatter writes as the repo's owner.
+    assert (
+        "$(GUARD_RUN) --user $(REPO_UID):$(REPO_GID) $(LUXLINT_IMAGE) --format"
+        in "\n".join(recipe("format"))
+    )
     assert recipe("build") == ["$(call BUILD_ARTIFACTS,$(CHECKOUT))"]
     assert "-v $(1):/repo" in definition("BUILD_ARTIFACTS")
     # pip needs a home it can write as a user the image does not know.
@@ -61,9 +66,9 @@ def test_the_pinned_build_set_hashes_every_requirement():
         assert "==" in line and line.endswith("\\"), line
 
 
-def test_the_suite_holds_its_slot_in_the_recipe_shell_and_runs_capped():
+def test_the_suite_skips_without_a_registry_and_runs_capped():
     first = recipe("test")[0]
-    assert "$(SKIP_NO_REGISTRY); $(guard_slot); D=" in first
+    assert "$(SKIP_NO_REGISTRY); D=" in first
     assert "docker run --rm $(guard_caps)" in first
 
 
@@ -298,7 +303,6 @@ def test_every_guard_target_run_alone_skips_without_a_registry():
         "format",
         "status",
         "honest",
-        "guard-version-check",
         "onboard-check",
         "onboard-guards",
     ):
@@ -338,11 +342,25 @@ def test_onboard_guards_judges_the_audit_exit_status_and_reports_it():
 
 def test_the_version_check_fails_when_it_cannot_pull_or_read_latest():
     text = "\n".join(recipe("guard-version-check"))
-    assert "docker pull -q $$img:latest >/dev/null 2>&1 || {" in text
-    assert "rc=1; continue; }" in text
+    pull = text[text.index("if docker pull -q $(REGISTRY)/luxardolabs/$$g:latest") :]
+    failed = pull[pull.index("else printf") : pull.index("fi;")]
+    assert "could not pull its latest" in failed
+    assert "rc=1; continue;" in failed
     assert "|| true" not in text
     branch = text[text.index('if [ -z "$$latest" ]') :]
     assert "rc=1" in branch[: branch.index("elif")]
+
+
+def test_release_reds_stops_on_a_guard_without_a_verdict():
+    text = "\n".join(recipe("release-reds"))
+    judged = text[text.index("judged() {") : text.index("}; };")]
+    assert '[ $$rc -le 1 ] && [ -s ".$$1-reds.json" ] || {' in judged
+    assert "exit 1" in judged
+    for guard in ("luxlint", "luxarch", "luxaudit"):
+        assert (
+            f"rc=0; $(GUARD_RUN) $({guard.upper()}_IMAGE) --json > .{guard}-reds.json"
+            f" || rc=$$?; judged {guard}"
+        ) in text
 
 
 def test_the_commit_message_scan_is_phony():

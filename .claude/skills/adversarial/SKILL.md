@@ -3,7 +3,7 @@ name: adversarial
 description: Attack a change before calling it done — an independent agent that did not write the change tries to make it wrong (security, tenant isolation, data integrity, money, the real stack), reproduces each break as a failing test or a probe, and the author fixes every confirmed break and commits the test. Run it from /wrap-up for any change touching auth, tenancy, data writes or migrations, money, secrets or personal data, deploys, or a guard-red fix.
 ---
 
-<!-- luxarch:adversarial-skill asset v12 - DO NOT edit this marker line; it is how repo.emitted_assets_current knows your copy is current. Re-emit with `luxarch --emit adversarial-skill`. -->
+<!-- luxarch:adversarial-skill asset v13 - DO NOT edit this marker line; it is how repo.emitted_assets_current knows your copy is current. Re-emit with `luxarch --emit adversarial-skill`. -->
 
 # Adversarial pass
 
@@ -239,7 +239,7 @@ In a re-attack round (step 4), add to the prompt: `ALREADY FOUND AND FIXED (do n
 - **Merge duplicates first.** Two findings with the same reproduction and the same failing line are one finding, whatever their titles say: fix and test it once.
 - **LOW-LIKELIHOOD findings (step 0) are recorded, not fixed**: one line each in your report with the reproduction, no fix, no re-attack, no owner question.
 - **Every CONFIRMED finding is fixed in this work**, and its reproducing test is moved into the suite and committed. Run it against the code without the fix first and record its failing line (`/wrap-up` step 2).
-- A finding whose fix is genuinely the owner's call (scope the owner set, money, data semantics) is one question to the owner, asked now (`luxarch --doc FLEET-AGENT-CONDUCT-STANDARD`, "Asking the owner"). The change waits on the answer, and the red stays red until it is decided.
+- A finding whose fix is genuinely the owner's call (scope the owner set, money, data semantics) is filed now as its own issue, `on_hold` with `waiting_on: "owner: <the question?>"` (`luxarch --doc FLEET-AGENT-CONDUCT-STANDARD`, "Asking the owner"). The change waits on the answer, and the red stays red until it is decided.
 - **A finding in what a guard emits or prescribes is a `/escalate`, never a local fix.** That is every GUARD DEFECT, and any finding inside a NOT THE CHANGE region (step 1): an emitted asset, or text copied word for word from a playbook remedy or a rule's fix text. Never patch that text, and never replace it with a mechanism of your own: the escalation carries the reproduction, and the text stays as the guard ships it while it is open.
 - **INCONCLUSIVE stays open.** Uncertainty never clears a finding: re-run that attack yourself, removing what stopped the attacker, until it reproduces (then it is CONFIRMED and fixed) or runs clean against a passing control. It never counts toward a clean pass.
 - **UNREPRODUCED is probed again, by you.** Each UNREPRODUCED suspicion is re-probed by the author with the attacker's reason in hand, until it reproduces (then it is CONFIRMED and fixed) or the probe shows it is not a defect, with that probe and its control in your report. A guess is never fixed without a reproduction, and never left unprobed.

@@ -1,16 +1,36 @@
 {
   "guard": "luxaudit",
-  "guard_version": "0.22.1",
+  "guard_version": "0.24.0",
   "repo": "/repo",
   "packages": 11,
   "source": "requirements/audit.txt, requirements/build.txt",
   "summary": {
-    "PASS": 11,
-    "FAIL": 0,
+    "PASS": 10,
+    "FAIL": 1,
     "XFAIL": 0,
     "INERT": 1
   },
-  "vulnerable": [],
+  "vulnerable": [
+    {
+      "package": "pillow",
+      "version": "13.0.0",
+      "vuln_id": "CVE-2026-137940",
+      "severity": "",
+      "ecosystem": "pypi",
+      "fix": "(no fix released)",
+      "sources": [
+        "requirements/audit.txt"
+      ],
+      "occurrences": [
+        {
+          "listed": [
+            "requirements/audit.txt"
+          ],
+          "file": "requirements/audit.txt"
+        }
+      ]
+    }
+  ],
   "deferred": [],
   "banned": [],
   "not_audited": [],
@@ -24,6 +44,7 @@
     "inert_reason": "no Dockerfile, so the repo ships no image of its own",
     "error": "",
     "not_released": [],
+    "os": [],
     "vulnerable": [],
     "deferred": []
   },
@@ -32,6 +53,6 @@
     "expired": [],
     "unjudged": []
   },
-  "commit": "48347adbda23a897538538554860ae9b09756745",
-  "generated_at": "2026-11-30T23:14:19Z"
+  "commit": "57a69d50dfbd781c2bc3dfa25362d3da86edd89a",
+  "generated_at": "2026-12-23T08:02:44Z"
 }

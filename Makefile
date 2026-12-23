@@ -44,9 +44,9 @@ LUX_REGISTRY ?=
 # trails the published :latest (it is the first step of `make check`), and
 # `make guard-upgrade` bumps every pin and prints what newly bites. Keep the `:=` form —
 # guard-upgrade's sed rewrites exactly these three lines.
-LUXARCH_VERSION  := 0.378.0
-LUXLINT_VERSION  := 0.84.0
-LUXAUDIT_VERSION := 0.22.1
+LUXARCH_VERSION  := 0.390.0
+LUXLINT_VERSION  := 0.89.0
+LUXAUDIT_VERSION := 0.24.0
 
 LUXARCH_IMAGE  ?= $(LUX_REGISTRY)/luxardolabs/luxarch:$(LUXARCH_VERSION)
 LUXLINT_IMAGE  ?= $(LUX_REGISTRY)/luxardolabs/luxlint:$(LUXLINT_VERSION)
@@ -56,7 +56,7 @@ LUXAUDIT_IMAGE ?= $(LUX_REGISTRY)/luxardolabs/luxaudit:$(LUXAUDIT_VERSION)
 REGISTRY = $(LUX_REGISTRY)
 LUXLINT  = $(LUXLINT_IMAGE)
 
-# luxarch:guard-run asset v16 - DO NOT edit this marker line; it is how repo.emitted_assets_current knows your copy is current. Re-emit with `luxarch --emit guard-run`.
+# luxarch:guard-run asset v20 - DO NOT edit this marker line; it is how repo.emitted_assets_current knows your copy is current. Re-emit with `luxarch --emit guard-run`.
 # ── GUARD_RUN: how every guard sees this checkout ───────────────────────────────────────────────────
 # Emitted by `luxarch --emit guard-run`; paste it above the targets that run the guards (`status:`, and
 # `arch:` / `lint:` / `audit:` where they run a guard image).
@@ -90,7 +90,7 @@ override GUARD_MAIN := $(if $(filter command,$(origin GUARD_MAIN)),$(GUARD_MAIN)
 # luxlint read a makefile with (`make -n`, in a copy of the tree, CURDIR naming the real one, each
 # sub-make at its own MAKELEVEL) were refused at the first sub-make, so a correctly wired repo read
 # red. The block's own variables are set with `override` and never
-# exported (but GUARD_SLOT_SH, the slot code each recipe's shell reads), so neither `make -e` nor a parent's bare `export` can hand a sub-make other values.
+# exported, so neither `make -e` nor a parent's bare `export` can hand a sub-make other values.
 # Refused rather than misread: a `-f` path holding two spaces in a row or a tab
 # (MAKEFILE_LIST collapses them: run `make -C`), and a checkout path holding `:` (docker reads it
 # as a mount option). Not refused: under `make -n`, a guard line that make runs anyway (a `+` line,
@@ -102,284 +102,51 @@ unexport CURDIR GUARD_MAIN GUARD_HERE GUARD_PWD GUARD_RUN guard_same guard_dry
 override GUARD_HERE := $(shell set -- $(foreach w,$(MAKEFILE_LIST),'$(subst ','\'',$(w))'); p=; for w do p="$${p:+$$p }$$w"; if [ -f "$$p" ]; then h=$$(cd -P -- "$$(dirname -- "$$p")" && pwd -P); fi; done; printf '%s\n' "$$h")
 override GUARD_PWD := $(shell pwd -P)
 $(if $(and $(filter command,$(origin CURDIR)),$(or $(filter 0,$(MAKELEVEL)),$(guard_dry))),,$(if $(and $(GUARD_HERE),$(call guard_same,$(GUARD_HERE),$(GUARD_PWD)),$(call guard_same,$(GUARD_HERE),$(CURDIR))),,$(if $(filter environment%,$(origin GUARD_MAIN)),$(error REFUSING: GUARD_MAIN comes from the environment, so the caller chose a tree to mount: unset it))$(error REFUSING: make runs in $(GUARD_PWD) (CURDIR $(CURDIR)), not in this makefile's directory $(or $(GUARD_HERE),(not found)), so every guard would read the wrong tree: run make -C <the makefile's directory>)))
-# The slot code reaches the recipe's shell in GUARD_SLOT_SH, never in the recipe's text: a recipe line
-# without `@` prints only `eval "$GUARD_SLOT_SH"; guard_slot_run <dir> <count> <job> docker run …`, so
-# a log shows a wait only when a job waits. Set with `export override`: neither the environment nor
-# `make -e` replaces it, and each make hands its recipes its own.
-export override GUARD_SLOT_SH = guard_slot_run() ( $(guard_slot_body) $(guard_capped) )
-override GUARD_RUN = eval "$$GUARD_SLOT_SH"; gs_mem='$(subst ','\'',$(guard_cap_says))'; guard_slot_run $(guard_slot_vals) docker run --rm $(guard_caps) -v '$(subst ','\'',$(CURDIR))':/repo $(if $(GUARD_MAIN),$(if $(call guard_same,$(CURDIR),$(GUARD_MAIN)),,-v '$(subst ','\'',$(GUARD_MAIN))':'$(subst ','\'',$(GUARD_MAIN))':ro))
+override GUARD_RUN = docker run --rm $(guard_caps) $${LUXARCH_LAND_RUN:+--label "fleet.land-run=$$LUXARCH_LAND_RUN"} -v '$(subst ','\'',$(CURDIR))':/repo -v luxaudit-cache:/root/.cache/trivy $(if $(GUARD_MAIN),$(if $(call guard_same,$(CURDIR),$(GUARD_MAIN)),,-v '$(subst ','\'',$(GUARD_MAIN))':'$(subst ','\'',$(GUARD_MAIN))':ro))
+# The trivy cache (v17): every guard run mounts the `luxaudit-cache` volume at /root/.cache/trivy, the
+# one the image scan mounts, so luxaudit downloads its vulnerability database (1.8 GB) only when the
+# cached copy is out of date, not on every `make audit`. The other guards do not read it.
+# Under the land queue a guard container also carries `fleet.land-run=<id>` (LUXARCH_LAND_RUN, which
+# the queue sets per command): killing a docker CLI leaves its container running, so the queue removes
+# a command's containers when it stops that command at its time limit.
 #
-# ── Heavy-job slots (v5): at most HEAVY_SLOTS heavy jobs run on this machine at once ─────────────────
-# A full guard scan, the full gate (`make check`) and the full test suite each hold one slot for as long
-# as they run, counted across every checkout, session and user on the machine; the next one waits. Ten
-# parallel full scans once held 40 GiB on one host, and its timing tests failed at load 60. A slot is a
-# flock(2) lock on `<HEAVY_SLOT_DIR>/slot.<n>`, held on file descriptor 9 by the job's own processes:
-# GUARD_RUN runs the guard's `docker run` through a shell function (`guard_slot_run`, a subshell that
-# takes the slot and execs the client with it open), and the gate's and the suite's recipe shell
-# opens it, so every command they start inherits it. The kernel releases it when the last of them
-# exits, on a normal exit, Ctrl-C or kill -9 alike: there is no cleanup step and nothing goes stale.
-# A guard's container runs under the docker daemon, not under the client that started it, so a kill
-# -9 of the client frees the lock while the capped container runs on. So GUARD_RUN labels the
-# container `fleet.heavy-slot=<slot file>`, and a slot whose lock is free while a running container
-# carries its label (`docker ps -q --filter label=...` lists one) counts as held: the slot stays
-# taken until that container ends (v9). Where docker cannot be asked, only the lock counts.
-# Under the land queue a guard container also carries `fleet.land-run=<id>` (LUXARCH_LAND_RUN,
-# which the queue sets per command): killing a docker CLI leaves its container running, so the
-# queue removes a command's containers when it stops that command at its time limit.
-# It is taken with util-linux flock(1), or where there is none (macOS, or another flock that may
-# lack its options) with python3's fcntl.flock on the same descriptor; with neither, the job is
-# refused, naming both. The code is POSIX sh, so macOS's /bin/sh (bash 3.2) and BSD tools run it.
-# The slot code runs in the recipe's own shell and holds under `set -e` there, as the fleet's
-# recipes run: a held slot, a slot file another job made first or an ancestor that exits mid-walk
-# moves the job on, never ends it.
-#   - WAITING polls each second and, once it has waited a second, prints one line on stderr naming
-#     the jobs that hold the slots (each holder writes `slot.<n>.who` as it takes one, a job nested
-#     through an ancestor as its own lock is granted). A job never fails for want of a slot, and
-#     never runs without one.
-#   - TARGETED runs take none: a GUARD_RUN naming `--rule <id>` (a value holding more than blanks
-#     and commas, which luxarch drops, so `--rule ' '` runs every rule), or a flag that scans nothing
-#     (`--emit*`, `--doc`, `--docs`, `--playbook`, `--version`, `--list-rules`, `--changelog`,
-#     `--new-rules`, `--coverage-ratchet`, `--help`), a luxarch run with `--path <file>` (a value
-#     holding more than blanks), which from luxarch 0.373.0 runs only the per-file rules on the named
-#     files, and `make test-fast PYTEST_ARGS=<…>`. The image is read as docker reads it: the first
-#     word after `docker run` that is no option and no option's value (`-v <mount>`, `--name <x>`,
-#     `-e <K=V>`). It is `luxarch:<version>` at 0.373.0 or later, or a checkout's own
-#     `luxarch:local-<hash>`. Only the words after it are the guard's, so `--path` and the modes that
-#     read the whole repo (`--plan`, `--sweep`, `--ratchet`, `--json`) are read there, and an
-#     `--entrypoint` anywhere makes it a full scan. Every other guard run is a full scan and takes
-#     one: `--path` on an older image, under another tag, or on another guard, too.
-#   - NESTED heavy jobs take no second slot: a job whose descriptor 9 is open on one of slots
-#     1..HEAVY_SLOTS and holds its lock runs inside the job that took it (`check` running `test`
-#     running a scan), so it starts at once, at HEAVY_SLOTS=1 too. So does a job one of whose
-#     ancestor processes has descriptor 9 open on a slot while it is locked (read from /proc),
-#     which finds the holder through a process that closed the descriptors it inherited (Python's
-#     subprocess does by default). An ancestor's slot counts whatever this job's own HEAVY_SLOTS is
-#     (every slot file in the directory, `slot.1` up to the first number with no file): a job that
-#     reads a smaller count than its holder (another makefile, or the machine's size read when docker
-#     could not answer) still runs inside the holder's slot, where waiting for a slot of its own
-#     would hold one slot while waiting for another. Where neither the descriptor nor /proc leads
-#     back (macOS has no /proc; a job reparented or started with its descriptors closed), the
-#     environment does: every job that holds or runs in a slot exports FLEET_HEAVY_SLOT=<pid>:<start
-#     time>:<slot file> (its shell's pid, that process's start time from `ps -o lstart=`, read in UTC
-#     and the C locale so a child with another TZ or locale reads the same time, or /proc where
-#     there is no ps), which sub-makes, parallel legs, background shells and Python children
-#     inherit. A job trusts it only when that slot file is in its own HEAVY_SLOT_DIR, a process with
-#     that pid runs and started at that time (a reused pid did not), and the slot's lock is held; a
-#     stale or malformed token is ignored. That job opens the slot on
-#     descriptor 9 itself and waits in the background to take the lock, so it keeps the slot
-#     after its ancestor exits, for as long as it runs. The waiter holds descriptor 9 and no other:
-#     it closes 0 and 3 to 8, so a lock its job holds there (a gate leg's place on 8, a recipe's
-#     own `flock`) ends with the job, not with the slot the waiter waits for. A held lock is the proof on every path: no
-#     descriptor or token earns a slot whose lock nobody holds.
-#   - HOW MANY (v16): unset, HEAVY_SLOTS is a ceiling from the machine as docker reports it
-#     (`docker info`, asked once per make): one slot per 2 CPUs, and no more than 85% of its memory
-#     holds at 4096 MiB a job (what a full luxarch scan of the fleet's largest repo peaks at), at
-#     least 1; 3 where docker cannot say. A 32-CPU, 57 GiB machine runs up to 12, a 32-CPU, 96 GiB
-#     one up to 16, a 64-CPU, 128 GiB one up to 27. The ceiling bounds the CPUs; memory is judged per
-#     job as it is admitted, below.
-#   - EACH JOB'S CAP (v16): HEAVY_MEMORY, each container's hard cap, is by default the largest of
-#     a third of two thirds of the machine (18.7 GiB on an 82 GiB machine), half of two thirds up to
-#     9g, and two thirds up to 5461m: never less than a smaller machine gets, and a gate's two legs
-#     run at half of it each, so a heavy suite keeps the memory it was measured to need. The cap is a
-#     limit, not a reservation.
-#   - ADMITTED BY USE (v16): below the ceiling, a job takes a free slot while no other slot is held,
-#     or while the machine's available memory (`MemAvailable`, /proc/meminfo) covers its request,
-#     half its HEAVY_MEMORY, plus what every running heavy job has yet to use of its own request
-#     (each records its request and cap in `slot.<n>.rq` as it takes the slot; every slot file is
-#     read, however high)
-#     (the request less the memory its containers use now, their own and not the page cache
-#     MemAvailable already counts as free: `anon` in each cgroup's memory.stat, found by the
-#     `fleet.heavy-slot` label; all of it where that cannot be read). So the memory the running jobs
-#     really use decides how many more start, and a job that has not grown yet still holds its
-#     request. Where free memory cannot be read (no /proc, as on macOS; DOCKER_HOST naming another
-#     machine's daemon; or a /proc whose total is not the memory docker reports, a docker context
-#     or a VM) a job is admitted only while its cap and every running job's fit in 85% of the
-#     memory docker has. Admission runs under one lock in HEAVY_SLOT_DIR (`.admit`), so jobs
-#     starting together are counted one by one; a job takes the highest free slot, leaving the low
-#     ones, which blocks that count fewer slots also use. A job that waits says why, naming only the
-#     jobs that hold a slot: every slot in use, or the memory and what it needs.
-#     Set HEAVY_SLOTS or HEAVY_MEMORY in Makefile.local to size a machine by hand; a HEAVY_MEMORY past
-#     85% of the memory says so once on stderr.
-#     HEAVY_MEMORY is read as docker reads a size (24g, 24GB, 24GiB and 24576MB are one size); a
-#     value docker would not read is refused.
-#   - A GATE'S LEGS SHARE ITS SLOT (v14): the check gate holds one slot and runs its legs at once,
-#     so its legs split that slot's HEAVY_MEMORY. Each container a leg runs is capped at
-#     HEAVY_LEG_MEMORY (half the slot's HEAVY_MEMORY, in whole MiB, unless Makefile.local sets it;
-#     never more than the slot's HEAVY_MEMORY), and the gate runs at once only as many legs as fit
-#     (HEAVY_MEMORY / HEAVY_LEG_MEMORY, at least 1: two by default); the next leg waits inside the gate until one ends. A leg reads its cap from
-#     FLEET_HEAVY_LEG (MiB), which the gate exports after its fatal steps, which run alone at the
-#     whole HEAVY_MEMORY. A value that is not a whole number of MiB at most this job's own budget is
-#     ignored, so the variable can only lower a cap, never raise one. A gate that is itself a leg
-#     shares out that leg's cap. A job outside a gate (a plain `make test`) keeps the whole
-#     HEAVY_MEMORY. HEAVY_LEG_MEMORY is machine configuration, read as HEAVY_MEMORY is.
-#   - HEAVY_SLOTS and HEAVY_SLOT_DIR are machine settings: set them in Makefile.local (`HEAVY_SLOTS :=
-#     2`, a whole number from 1 to 9999). From the environment, the command line or `--eval` they
-#     are refused, as check refuses CHECK_LEGS: a value set in passing would let one caller choose
-#     how many heavy jobs the whole machine runs. So is `-I <dir>` (outside `make -n`), from which
-#     make reads a Makefile.local this checkout lacks.
-#   - THE DIRECTORY is `/var/tmp/fleet-heavy-slots`, not under TMPDIR: TMPDIR is per user on macOS and
-#     per session in some agent harnesses, which would give each its own slots. `/var/tmp` exists,
-#     sticky and writable by every user, on Linux and macOS, and it is not where per-run scratch
-#     goes (`repo.makefile_no_fixed_tmp` reds a fixed `/tmp` path: the slots are shared on purpose).
-#     The directory is made 1777 (sticky and world-writable, as /tmp is) so every user can add a slot
-#     file, and each slot file 644 so every user can open it read-only, which is all a lock needs: two
-#     users on one machine share one cap. A slot directory or file that is a symlink, not a plain
-#     file, or unreadable is refused, naming it.
-# The cap counts slots 1..HEAVY_SLOTS of each caller, so a caller with a larger setting
-# (or a second makefile given with `-f` that sets one) uses more slots than one with a smaller; a
-# process a job starts that outlives it (a backgrounded daemon) keeps the descriptor, and so the slot,
-# until it exits; a job whose environment was cleared (`env -i`) and whose descriptors were closed
-# is not seen as nested where there is no /proc (macOS), and waits for a slot of its own; a job
-# a gate's leg starts with its environment cleared (`env -i`) loses FLEET_HEAVY_LEG and runs at the
-# whole HEAVY_MEMORY beside the gate's other legs; a
-# FLEET_HEAVY_SLOT copied from a live holder (its pid, start time and slot) makes a job read as
-# nested in that slot; and an ancestor shell that opens
-# a held slot file on descriptor 9 by hand makes its children read as nested in that slot.
-# Also as built: a `--rule` substring that matches many rules (`--rule .`) is taken as
-# targeted; a job nested through an ancestor runs unlocked from the moment it finds the ancestor's
-# lock until its own background request reaches the kernel, so an ancestor that exits in that window
-# (milliseconds; not hit unloaded in 50 tries) lets a new job share its slot; a slot file removed
-# while held (`rm`; systemd-tmpfiles skips locked files) is made anew, and its next holder runs beside
-# the old one; the ancestor walk cannot read another user's /proc entries, so a job started as
-# another user through a process that closed its descriptors waits for a slot of its own (at
-# HEAVY_SLOTS=1, on its own ancestor); a user who creates a slot file others cannot read makes their
-# jobs refuse; a `slot.<n>.who` left by another user cannot be replaced, so waiters may name an
-# earlier job; and a command that unlocks its inherited descriptor 9 (`flock -u 9`) frees its job's
-# slot.
-# The machine's size as docker reports it (its CPUs, and its memory in MiB), asked once per make.
+# ── Caps: every guard and test container runs bounded ─────────────────────────────────────────────
+# Each container a guard block starts is capped at HEAVY_MEMORY, memory and swap alike, with its OOM
+# score raised to 500, so a run that grows is the one the kernel kills, never an app or its database.
+# HEAVY_MEMORY defaults to half the memory docker reports (6g when docker gives no answer); HEAVY_CPUS
+# adds a CPU quota (unset, a suite sizes its workers from the host's cores). Both are set in
+# Makefile.local, never from the environment or the command line. A HEAVY_MEMORY past 85% of the
+# memory docker reports says so once on stderr: one run that grows to it takes the memory the app
+# and its database need.
+#
+# Nothing counts jobs and nothing waits for a turn: every gate, leg and suite starts at once. The
+# machine-wide bound is the kernel's. On a machine with a `fleet-ci.slice` systemd slice
+# (FLEET_CI_SLICE; systemd names its cgroup, `systemctl show -p ControlGroup`, and nests a
+# hyphenated name: fleet-ci.slice is fleet.slice/fleet-ci.slice), every capped container also runs inside it
+# (`--cgroup-parent`), so all of them together stay within the slice's MemoryHigh, where the kernel
+# throttles and reclaims, and its MemoryMax. App stacks and databases run outside the slice. Without
+# the slice (macOS, where Docker Desktop's VM memory is the bound, or a machine nobody set up) each
+# container keeps its own cap. The slice's unit file is in `luxarch --doc FLEET-AGENT-CONDUCT-STANDARD`,
+# "Shared machine".
 override guard_machine = $(eval override guard_machine := $(shell docker info --format '{{.NCPU}} {{.MemTotal}}' 2>/dev/null | awk '$$1 ~ /^[0-9]+$$/ && $$2 ~ /^[0-9]+$$/ { printf "%d %d\n", $$1, $$2 / 1048576; exit }'))$(guard_machine)
-# A size in MiB (the variable named), read as docker reads a size: a number, then an optional k, m,
-# g, t or p (any case), an optional `i` and an optional `b`, so 24g, 24GB, 24GiB and 24576MB are one
-# size, and a bare number is bytes. HEAVY_MEMORY and HEAVY_LEG_MEMORY are read so, once per make, and
-# a value docker would not read is refused, naming it: read as no size, the slot count would follow
-# the machine and overcommit it.
-override guard_size_mib = $(shell printf '%s\n' '$(subst ','\'',$($(1)))' | awk '{ v = tolower($$0); sub(/b$$/, "", v); sub(/i$$/, "", v); u = substr(v, length(v)); if (u ~ /^[kmgtp]$$/) v = substr(v, 1, length(v) - 1); else u = ""; sub(/ $$/, "", v); if (v !~ /^[0-9]+(\.[0-9]+)?$$/) { print "x"; exit } n = v + 0; if (u == "p") n *= 1073741824; else if (u == "t") n *= 1048576; else if (u == "g") n *= 1024; else if (u == "k") n /= 1024; else if (u == "") n /= 1048576; if (n < 1) n = 1; printf "%d\n", n; exit }')
+# A size of 0 is refused like any size docker cannot read: docker takes `--memory=0` as no limit.
+override guard_size_mib = $(shell printf '%s\n' '$(subst ','\'',$($(1)))' | awk '{ v = tolower($$0); sub(/b$$/, "", v); sub(/i$$/, "", v); u = substr(v, length(v)); if (u ~ /^[kmgtp]$$/) v = substr(v, 1, length(v) - 1); else u = ""; sub(/ $$/, "", v); if (v !~ /^[0-9]+(\.[0-9]+)?$$/) { print "x"; exit } n = v + 0; if (u == "p") n *= 1073741824; else if (u == "t") n *= 1048576; else if (u == "g") n *= 1024; else if (u == "k") n /= 1024; else if (u == "") n /= 1048576; if (n <= 0) { print "x"; exit } if (n < 1) n = 1; printf "%d\n", n; exit }')
 override guard_memory_mib = $(eval override guard_memory_mib := $(call guard_size_mib,HEAVY_MEMORY))$(if $(filter-out x,$(guard_memory_mib)),,$(error REFUSING: HEAVY_MEMORY is "$(HEAVY_MEMORY)", not a size docker reads (a number with k, m, g or t, as in 24g, 24GiB or 24576m): set it in Makefile.local))$(guard_memory_mib)
-override guard_leg_mib = $(eval override guard_leg_mib := $(call guard_size_mib,HEAVY_LEG_MEMORY))$(if $(filter-out x,$(guard_leg_mib)),,$(error REFUSING: HEAVY_LEG_MEMORY is "$(HEAVY_LEG_MEMORY)", not a size docker reads (a number with k, m, g or t, as in 24g, 24GiB or 24576m): set it in Makefile.local))$(guard_leg_mib)
-# The cap of one leg of a gate, in MiB: FLEET_HEAVY_LEG from the environment (the gate exports it) when
-# it is a whole number no larger than HEAVY_MEMORY; else empty, and the job runs at HEAVY_MEMORY.
-override guard_leg_env = $(eval override guard_leg_env := $(if $(filter environment%,$(origin FLEET_HEAVY_LEG)),$(shell awk -v v='$(subst ','\'',$(FLEET_HEAVY_LEG))' -v m='$(guard_memory_mib)' 'BEGIN { if (v ~ /^[1-9][0-9]*$$/ && length(v) < 10 && v + 0 <= m + 0) print v + 0 }')))$(guard_leg_env)
-# The memory every capped container of this job runs at, and how a run killed at it names it.
-override guard_cap = $(if $(guard_leg_env),$(guard_leg_env)m,$(HEAVY_MEMORY))
-override guard_cap_says = $(if $(guard_leg_env),HEAVY_LEG_MEMORY $(guard_leg_env)m$(guard_comma) one leg of a gate,HEAVY_MEMORY $(HEAVY_MEMORY))
-override guard_comma := ,
-# A gate shares out this job's budget (HEAVY_MEMORY, or its own leg cap when the gate is itself a
-# leg): each leg at HEAVY_LEG_MEMORY or the whole budget, whichever is less, as many at once as fit.
-override guard_leg_cap = $(shell awk -v m='$(or $(guard_leg_env),$(guard_memory_mib))' -v l='$(guard_leg_mib)' 'BEGIN { print (l + 0 < m + 0 ? l : m) + 0 }')
-override guard_leg_fit = $(shell awk -v m='$(or $(guard_leg_env),$(guard_memory_mib))' -v l='$(guard_leg_mib)' 'BEGIN { k = int(m / l); print (k < 1 ? 1 : k) }')
-# The memory one job is counted at when it is admitted, in MiB: half its cap, HEAVY_MEMORY (at least 1).
-override guard_per_slot = $(shell awk -v m='$(guard_memory_mib)' 'BEGIN { k = int(m / 2); print (k < 1 ? 1 : k) }')
-override guard_default_slots = $(eval override guard_default_slots := $(or $(shell set -- $(guard_machine); [ $$# = 2 ] || exit 0; awk -v c="$$1" -v m="$$2" 'BEGIN { n = int(c / 2); k = int(m * 0.85 / 4096); if (k < n) n = k; if (n < 1) n = 1; if (n > 9999) n = 9999; print n }'),3))$(guard_default_slots)
-HEAVY_SLOTS ?= $(guard_default_slots)
-HEAVY_SLOT_DIR ?= /var/tmp/fleet-heavy-slots
-# ── Heavy-job caps: how much of the machine one guard or test container may take ────────────────────
-# Every guard run (and the test block's suite) runs with `--memory=HEAVY_MEMORY` (swap included, so it
-# cannot spill), or at HEAVY_LEG_MEMORY as one leg of a gate (v14, above). Every container a gate's
-# leg starts is capped so: the emitted db-verify and gitleaks blocks pass these caps too, and a leg
-# that runs two containers at once splits its cap between them (`guard_caps_at`). Without it one run that
-# grows (a full scan of a large repo reached 5-7 GB) shares the Docker VM's memory with the app and
-# its database, and when the VM runs out the kernel's OOM killer
-# picks whichever it likes: on one Mac it took the app and Postgres. Capped, a run that hits its own
-# limit is the one killed, exit 137, and it says so. Machine configuration, like HEAVY_SLOTS, set in
-# Makefile.local; unset, it is the largest of a third of two thirds of the Docker VM's memory, half
-# of two thirds up to 9g, and two thirds up to 5461m (`docker info`); 6g where docker cannot say. HEAVY_CPUS, when set,
-# adds `--cpus`; unset there is no CPU cap (a suite that sizes its workers from the host's cores, as
-# pytest-xdist's `-n auto` does, would run them all inside the quota).
-# Each also runs at `--oom-score-adj=500`, so when the VM runs out anyway the kernel kills a guard
-# or test container before the app and its database, which compose ranks at -500
-# (`repo.compose_oom_ranked`).
-# (recursive, so `docker info` runs only when a heavy-job setting is expanded, once per make)
-override guard_default_memory = $(or $(shell set -- $(guard_machine); [ $$# = 2 ] || exit 0; awk -v m="$$2" 'BEGIN { t = int(m * 2 / 3); k = int(t / 3); h = int(t / 2); if (h > 9216) h = 9216; if (h > k) k = h; s = (t < 5461 ? t : 5461); if (s > k) k = s; if (k < 1024) k = 1024; print k "m" }'),6g)
+override guard_default_memory = $(or $(shell set -- $(guard_machine); [ $$# = 2 ] || exit 0; awk -v m="$$2" 'BEGIN { k = int(m / 2); if (k < 1024) k = 1024; print k "m" }'),6g)
 HEAVY_MEMORY ?= $(guard_default_memory)
-# Unset, one leg of a gate is capped at half the slot's HEAVY_MEMORY (whole MiB, at least 1), so a
-# gate runs two legs at once and each leg's suite keeps room for one test that grows.
-override guard_default_leg_memory = $(shell awk -v m='$(guard_memory_mib)' 'BEGIN { k = int(m / 2); if (k < 1) k = 1; print k "m" }')
-HEAVY_LEG_MEMORY ?= $(guard_default_leg_memory)
+override guard_over = $(eval override guard_over := $(shell set -- $(guard_machine); [ $$# = 2 ] || exit 0; awk -v p='$(guard_memory_mib)' -v m="$$2" 'BEGIN { if (p > m * 0.85) print m }'))$(if $(guard_over),$(warning HEAVY_MEMORY $(HEAVY_MEMORY) is more than 85% of the $(guard_over) MiB docker has: one run that grows to it takes the memory the app and its database need; lower it in Makefile.local))$(guard_over)
 HEAVY_CPUS ?=
-unexport HEAVY_SLOTS HEAVY_SLOT_DIR HEAVY_MEMORY HEAVY_LEG_MEMORY HEAVY_CPUS guard_slot guard_slot_vals guard_slot_body guard_caps guard_capped guard_machine guard_memory_mib guard_per_slot guard_default_slots guard_default_memory guard_default_leg_memory guard_size_mib guard_leg_mib guard_leg_env guard_cap guard_cap_says guard_comma guard_leg_cap guard_leg_fit guard_caps_from guard_cap_mib guard_caps_at
-override guard_caps_from = $(foreach v,HEAVY_MEMORY HEAVY_LEG_MEMORY HEAVY_CPUS,$(if $(filter environment% command,$(origin $(v))),$(error REFUSING: $(v) comes from the $(origin $(v)), so the caller chose how much of this machine one heavy job may take: set it in Makefile.local)))
-override guard_caps = $(guard_caps_from)$(if $(guard_memory_mib),)--oom-score-adj=500 --memory='$(subst ','\'',$(guard_cap))' --memory-swap='$(subst ','\'',$(guard_cap))'$(if $(HEAVY_CPUS), --cpus='$(subst ','\'',$(HEAVY_CPUS))')
-# A job that runs several containers at once splits its cap among them: `$(call guard_caps_at,<MiB>)`
-# caps one of them at that many MiB of this job's guard_cap_mib (its leg cap in a gate, else
-# HEAVY_MEMORY), and the shares it hands out add up to no more than guard_cap_mib.
-override guard_cap_mib = $(or $(guard_leg_env),$(guard_memory_mib))
-override guard_caps_at = $(guard_caps_from)--oom-score-adj=500 --memory=$(strip $(1))m --memory-swap=$(strip $(1))m$(if $(HEAVY_CPUS), --cpus='$(subst ','\'',$(HEAVY_CPUS))')
-# the run, then its exit: 137 is a SIGKILL, which for a capped container is almost always its own limit
-override guard_capped = if [ -z "$$gs_x" ] && [ "$${1:-}" = docker ] && [ "$${2:-}" = run ]; then shift 2; set -- docker run --label "fleet.heavy-slot=$$gs_f" $${LUXARCH_LAND_RUN:+--label "fleet.land-run=$$LUXARCH_LAND_RUN"} "$$@"; fi; gs_rc=0; "$$@" || gs_rc=$$?; [ "$$gs_rc" != 137 ] || echo "$$gs_job: the container was killed (exit 137): at its memory cap ($$gs_mem), or by the kernel when the machine ran out of memory (\`dmesg\` says which): at its cap, raise $${gs_mem%% *} in Makefile.local; out of memory, lower HEAVY_SLOTS so the machine has room" >&2; exit "$$gs_rc"
-# make's own flags are what MAKEFLAGS holds before ` -- `: a variable's value after it can read like a flag.
-override guard_space := $(subst x,,x x)
-override guard_flags = $(subst :SP:, ,$(firstword $(subst :CUT:, ,$(subst $(guard_space),:SP:,$(subst $(guard_space)--$(guard_space),:CUT:,x $(MAKEFLAGS))))))
-override guard_slot_vals = $(foreach v,HEAVY_SLOTS HEAVY_SLOT_DIR,$(if $(filter environment% command,$(origin $(v))),$(error REFUSING: $(v) comes from the $(origin $(v)), so the caller chose how many heavy jobs this machine runs at once: set it in Makefile.local)))$(if $(filter --eval=%,$(MAKEFLAGS)),$(error REFUSING: --eval adds makefile text from the command line, which could choose the heavy-job slots: put it in Makefile.local))$(if $(guard_dry),,$(if $(filter -I% --include-dir%,$(guard_flags)),$(error REFUSING: -I lets make read a Makefile.local from another directory, which could choose the heavy-job slots: run without it)))'$(subst ','\'',$(HEAVY_SLOT_DIR))' '$(subst ','\'',$(HEAVY_SLOTS))' '$(subst ','\'',make $@ in $(CURDIR))' '$(guard_memory_mib):$(subst ','\'',$(HEAVY_MEMORY))' '$(guard_per_slot)' '$(word 2,$(guard_machine))'
-override guard_slot = $(if $(guard_dry),:,set -- $(guard_slot_vals); $(guard_slot_body) :)
-override guard_slot_body = gs_d=$$1 gs_n=$$2 gs_job=$$3 gs_ov=$$4 gs_rq=$$5 gs_dm=$$6; shift 6; gs_cp=$${gs_ov%%:*}; \
-  case "$$gs_n" in (""|0*|*[!0-9]*|?????*) echo "REFUSING: HEAVY_SLOTS is \"$$gs_n\", not a whole number from 1 to 9999: set it in Makefile.local" >&2; exit 2;; esac; \
-  gs_x=; gs_p=; gs_pa=; gs_nw=; gs_la=; gs_im=; gs_rn=; gs_sk=; for gs_a in "$$@"; do case "$$gs_p" in (--rule) case "$$gs_a" in (*[![:space:],]*) gs_x=1;; esac;; (--path) [ -z "$$gs_im" ] || case "$$gs_a" in (*[![:space:]]*) gs_pa=1;; (*) gs_nw=1;; esac;; esac; \
-    case "$$gs_a" in (--rule=*[![:space:],]*|--emit|--emit=?*|--emit-*|--doc|--doc=?*|--docs|--playbook|--playbook=?*|--version|--list-rules|--changelog|--new-rules|--coverage-ratchet|--help) gs_x=1;; (--entrypoint|--entrypoint=*) gs_nw=1;; esac; \
-    if [ -n "$$gs_im" ]; then case "$$gs_a" in (--path=*[![:space:]]*) gs_pa=1;; (--path=*|--pl*|--sw*|--ra*|--js*) gs_nw=1;; esac; \
-    elif [ -z "$$gs_rn" ]; then [ "$$gs_a" != run ] || gs_rn=1; \
-    elif [ -n "$$gs_sk" ]; then gs_sk=; \
-    else case "$$gs_a" in (-v|--volume|-e|--env|--env-file|--name|-h|--hostname|-w|--workdir|--network|--net|--network-alias|-u|--user|-l|--label|--label-file|--mount|--platform|-m|--memory|--memory-swap|--memory-reservation|-c|--cpu-shares|--cpus|--cpuset-cpus|--oom-score-adj|--add-host|--cap-add|--cap-drop|--device|--dns|--group-add|--ipc|--pid|--uts|--userns|--cgroupns|--security-opt|--tmpfs|--ulimit|--shm-size|--log-driver|--log-opt|-p|--publish|--expose|--runtime|--gpus|--restart|--stop-signal|--stop-timeout|--cidfile|--pull|--volumes-from|--link|--ip|--ip6|--mac-address|--health-cmd|--health-interval|--health-retries|--health-timeout|--isolation|--attach|-a) gs_sk=1;; (-*) ;; \
-      (*) gs_im=1; case "$$gs_a" in (luxarch:local-?*|*/luxarch:local-?*) gs_la=1;; (luxarch:[0-9]*|*/luxarch:[0-9]*) \
-      gs_mj=$$(expr "x$$gs_a" : '.*luxarch:\([0-9][0-9]*\)\.' || :); gs_mn=$$(expr "x$$gs_a" : '.*luxarch:[0-9][0-9]*\.\([0-9][0-9]*\)' || :); \
-      if [ -n "$$gs_mj" ] && [ -n "$$gs_mn" ] && { [ "$$gs_mj" -gt 0 ] || [ "$$gs_mn" -ge 373 ]; }; then gs_la=1; fi;; esac;; esac; fi; gs_p=$$gs_a; done; \
-  [ -z "$$gs_pa" ] || [ -n "$$gs_nw" ] || [ -z "$$gs_la" ] || gs_x=1; \
-  gs_who() { gs_t=$$(mktemp "$$gs_d/.who.XXXXXX") && { printf "%s\n" "$$gs_job (shell pid $$$$, user $$(id -un 2>/dev/null))" > "$$gs_t"; chmod 644 "$$gs_t"; mv -f "$$gs_t" "$$gs_f.who" 2>/dev/null || rm -f "$$gs_t"; }; }; \
-  gs_free() { case "$${DOCKER_HOST:-}" in (""|unix://*) ;; (*) return 0;; esac; \
-    awk -v dm="$$gs_dm" '$$1 == "MemTotal:" { t = int($$2 / 1024) } $$1 == "MemAvailable:" { a = int($$2 / 1024); f = 1 } \
-      END { if (!f || (dm + 0 > 0 && (t < dm * 0.9 || t > dm * 1.1))) print ""; else print a }' /proc/meminfo 2>/dev/null; }; \
-  gs_used() { gs_u=0; for gs_c in $$(docker ps -q --no-trunc --filter "label=fleet.heavy-slot=$$1" 2>/dev/null); do case "$$gs_c" in (*[!0-9a-f]*) continue;; esac; \
-      for gs_cg in "/sys/fs/cgroup/system.slice/docker-$$gs_c.scope" "/sys/fs/cgroup/docker/$$gs_c"; do if [ -r "$$gs_cg/memory.stat" ]; then gs_b=$$(awk '$$1 == "anon" { print $$2; exit }' "$$gs_cg/memory.stat" 2>/dev/null); \
-        case "$$gs_b" in (""|*[!0-9]*) gs_b=0;; esac; gs_u=$$((gs_u + gs_b / 1048576)); break; fi; done; done; echo "$$gs_u"; }; \
-  gs_held() { [ -f "$$gs_d/slot.$$1" ] || return 1; ( exec 9<"$$gs_d/slot.$$1"; gs_lock ) 2>/dev/null; [ $$? = 75 ]; }; \
-  gs_top() { gs_tp=$$gs_n; for gs_x in "$$gs_d"/slot.*; do gs_x=$${gs_x\#\#*/slot.}; case "$$gs_x" in (""|*[!0-9]*|?????*) continue;; esac; [ "$$gs_x" -le "$$gs_tp" ] || gs_tp=$$gs_x; done; echo "$$gs_tp"; }; \
-  gs_sized() { gs_hr=$$gs_rq; gs_hc=$$gs_cp; if [ -f "$$gs_d/slot.$$1.rq" ] && [ ! -L "$$gs_d/slot.$$1.rq" ]; then read -r gs_a gs_b < "$$gs_d/slot.$$1.rq" || :; \
-      case "$$gs_a:$$gs_b" in (*[!0-9:]*|:*|*:) ;; (*) gs_hr=$$gs_a; gs_hc=$$gs_b;; esac; fi; }; \
-  gs_room() { gs_ot=0; gs_rs=0; gs_cs=0; gs_np=; gs_j=1; gs_tp=$$(gs_top); while [ "$$gs_j" -le "$$gs_tp" ]; do if [ "$$gs_j" != "$$1" ] && gs_held "$$gs_j"; then gs_ot=$$((gs_ot + 1)); \
-      gs_sized "$$gs_j"; gs_cs=$$((gs_cs + gs_hc)); gs_u=$$(gs_used "$$gs_d/slot.$$gs_j"); [ "$$gs_u" -ge "$$gs_hr" ] || gs_rs=$$((gs_rs + gs_hr - gs_u)); fi; gs_j=$$((gs_j + 1)); done; \
-    [ "$$gs_ot" = 0 ] && return 0; gs_fm=$$(gs_free); gs_nd=$$(( $${gs_rq:-0} + gs_rs )); \
-    case "$$gs_fm" in (""|*[!0-9]*) case "$$gs_dm:$$gs_cp" in (*[!0-9:]*|:*|*:) return 0;; esac; gs_np=1; gs_fm=$$((gs_dm * 85 / 100)); gs_nd=$$((gs_cs + gs_cp));; esac; \
-    [ "$$gs_fm" -ge "$$gs_nd" ]; }; \
-  gs_admit() { gs_af=$$gs_d/.admit; if [ ! -e "$$gs_af" ] && [ ! -L "$$gs_af" ]; then gs_t=$$(mktemp "$$gs_d/.slot.XXXXXX") && { chmod 644 "$$gs_t"; ln "$$gs_t" "$$gs_af" 2>/dev/null || :; rm -f "$$gs_t"; }; fi; \
-    [ -f "$$gs_af" ] && [ ! -L "$$gs_af" ] && exec 8<"$$gs_af" || return 0; \
-    if [ -n "$$gs_fl" ]; then flock 8; else python3 -I -c "import fcntl; fcntl.flock(8, fcntl.LOCK_EX)"; fi; }; \
-  gs_busy() { command -v docker >/dev/null 2>&1 && docker ps -q --filter "label=fleet.heavy-slot=$$1" 2>/dev/null | grep -qE '^[0-9a-f]{12,64}$$'; }; \
-  gs_fl=; if command -v flock >/dev/null 2>&1 && flock --version 2>/dev/null | grep -q util-linux; then gs_fl=1; fi; \
-  gs_lock() { if [ -n "$$gs_fl" ]; then flock -n -E 75 9; else python3 -I -c "import fcntl,os,sys; sys.excepthook=lambda t,v,b: os._exit(75 if t is BlockingIOError else 2); fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)"; fi; }; \
-  gs_start() { gs_st=$$(TZ=UTC0 LC_ALL=C ps -o lstart= -p "$$1" 2>/dev/null | tr -d ' :') || gs_st=; [ -n "$$gs_st" ] || gs_st=$$(sed -e 's/.*) //' "/proc/$$1/stat" 2>/dev/null | cut -d ' ' -f 20) || gs_st=; printf '%s\n' "$$gs_st"; }; \
-  gs_have=; if [ -z "$$gs_x" ]; then gs_i=1; while [ "$$gs_i" -le "$$gs_n" ]; do gs_f=$$gs_d/slot.$$gs_i; \
-      if [ /dev/fd/9 -ef "$$gs_f" ] && gs_lock; then gs_have=1; break; fi; gs_i=$$((gs_i + 1)); done; \
-    gs_m=$$gs_n; while [ "$$gs_m" -lt 9999 ] && [ -e "$$gs_d/slot.$$((gs_m + 1))" ]; do gs_m=$$((gs_m + 1)); done; \
-    gs_tk=$${FLEET_HEAVY_SLOT:-}; gs_tp=$${gs_tk%%:*}; gs_tr=$${gs_tk\#*:}; gs_ts=$${gs_tr%%:*}; gs_tf=$${gs_tr\#*:}; gs_tn=$${gs_tf\#"$$gs_d"/slot.}; \
-    case "$$gs_tp:$$gs_tn" in (*[!0-9:]*|:*|*:) ;; (*) if [ -z "$$gs_have" ] && [ "$$gs_tf" = "$$gs_d/slot.$$gs_tn" ] && [ -n "$$gs_ts" ] && [ -f "$$gs_tf" ] \
-      && [ "$$(gs_start "$$gs_tp")" = "$$gs_ts" ] && { ( exec 9<"$$gs_tf"; gs_lock ); [ $$? = 75 ]; }; then gs_have=1; gs_anc=1; gs_f=$$gs_tf; fi;; esac; \
-    gs_a=$$PPID; while [ -z "$$gs_have" ] && [ "$$gs_a" -gt 1 ] 2>/dev/null && [ -d "/proc/$$gs_a/fd" ]; do gs_i=1; \
-      [ -e "/proc/$$gs_a/fd/9" ] || gs_i=$$((gs_m + 1)); \
-      while [ "$$gs_i" -le "$$gs_m" ]; do gs_f=$$gs_d/slot.$$gs_i; \
-        if [ "/proc/$$gs_a/fd/9" -ef "$$gs_f" ] && { ( exec 9<"$$gs_f"; gs_lock ); [ $$? = 75 ]; }; then gs_have=1; gs_anc=1; break; fi; gs_i=$$((gs_i + 1)); done; \
-      gs_a=$$(sed -e "s/.*) . //" -e "s/ .*//" "/proc/$$gs_a/stat" 2>/dev/null) || gs_a=; done; \
-    if [ -n "$${gs_anc:-}" ]; then exec 9<"$$gs_f"; ( if [ -n "$$gs_fl" ]; then flock 9; else python3 -I -c "import fcntl; fcntl.flock(9, fcntl.LOCK_EX)"; fi && gs_who ) </dev/null >/dev/null 2>&1 3<&- 4<&- 5<&- 6<&- 7<&- 8<&- & fi; fi; \
-  if [ -z "$$gs_x$$gs_have" ]; then \
-    case "$$gs_dm:$$gs_cp" in (*[!0-9:]*|:*|*:) ;; (*) \
-      awk -v p="$$gs_cp" -v v="$${gs_ov\#*:}" -v m="$$gs_dm" -v j="$$gs_job" 'BEGIN { if (p > m * 0.85) printf "%s: HEAVY_MEMORY %s is %d MiB, more than 85%% of the %d MiB docker has (%d MiB): one job that grows to it takes the memory the app and its database need, and the OOM killer takes guard and test containers mid-run; lower HEAVY_MEMORY in Makefile.local\n", j, v, p, m, int(m * 0.85) }' >&2;; esac; \
-    if [ -L "$$gs_d" ] || { [ ! -d "$$gs_d" ] && ! mkdir -m 1777 "$$gs_d" 2>/dev/null && [ ! -d "$$gs_d" ]; }; then \
-      echo "REFUSING: the heavy-job slot directory $$gs_d (HEAVY_SLOT_DIR) is not a directory this job can use" >&2; exit 2; fi; \
-    gs_w=; gs_r=75; while :; do gs_admit; gs_i=$$gs_n; \
-      while [ "$$gs_i" -ge 1 ]; do gs_f=$$gs_d/slot.$$gs_i; \
-        if [ ! -e "$$gs_f" ] && [ ! -L "$$gs_f" ]; then gs_t=$$(mktemp "$$gs_d/.slot.XXXXXX") && { chmod 644 "$$gs_t"; ln "$$gs_t" "$$gs_f" 2>/dev/null || :; rm -f "$$gs_t"; }; fi; \
-        if [ -L "$$gs_f" ] || [ ! -f "$$gs_f" ] || [ ! -r "$$gs_f" ]; then \
-          echo "REFUSING: $$gs_f is not a plain file this job can read, so the heavy-job slots cannot be counted: remove it" >&2; exit 2; fi; \
-        exec 9<"$$gs_f"; gs_r=0; gs_lock || gs_r=$$?; [ "$$gs_r" != 0 ] || ! gs_busy "$$gs_f" || gs_r=75; \
-        if [ "$$gs_r" = 0 ] && ! gs_room "$$gs_i"; then exec 9<&-; gs_r=75; gs_mw=1; break; fi; [ "$$gs_r" = 75 ] || break 2; gs_i=$$((gs_i - 1)); done; \
-      exec 8<&-; \
-      if [ -z "$$gs_w" ]; then gs_w=0; elif [ "$$gs_w" = 0 ]; then gs_w=1; gs_h=; gs_hn=0; gs_i=1; gs_tp=$$(gs_top); while [ "$$gs_i" -le "$$gs_tp" ]; do gs_held "$$gs_i" || { gs_i=$$((gs_i + 1)); continue; }; gs_hn=$$((gs_hn + 1)); gs_o=; gs_f=$$gs_d/slot.$$gs_i.who; \
-          if [ -f "$$gs_f" ] && [ ! -L "$$gs_f" ]; then read -r gs_o < "$$gs_f" || :; fi; gs_h="$$gs_h$${gs_h:+; }$${gs_o:-slot $$gs_i: holder unknown}"; gs_i=$$((gs_i + 1)); done; \
-        if [ -n "$${gs_mw:-}" ] && [ -n "$$gs_np" ]; then echo "$$gs_job: waiting for memory: no free-memory reading here, so the caps of this job and the $$gs_ot running ($$gs_nd MiB, each its own HEAVY_MEMORY) must fit in 85% of the $$gs_dm MiB docker has; running ($$gs_hn): $$gs_h" >&2; \
-        elif [ -n "$${gs_mw:-}" ]; then echo "$$gs_job: waiting for memory: $$gs_fm MiB available, this job needs $$gs_nd MiB (its request, $$gs_rq MiB, half of HEAVY_MEMORY, and what the $$gs_ot running have yet to use of their own); running ($$gs_hn): $$gs_h" >&2; \
-        else echo "$$gs_job: waiting for a heavy-job slot ($$gs_n in use in $$gs_d, held by: $$gs_h)" >&2; fi; fi; gs_mw=; \
-      sleep 1; done; \
-    [ "$$gs_r" = 0 ] || { echo "REFUSING: could not lock the heavy-job slot $$gs_f with flock(1) or python3 (exit $$gs_r)" >&2; exit 2; }; \
-    gs_who; gs_t=$$(mktemp "$$gs_d/.rq.XXXXXX") && { printf '%s %s\n' "$$gs_rq" "$$gs_cp" > "$$gs_t"; chmod 644 "$$gs_t"; mv -f "$$gs_t" "$$gs_f.rq" 2>/dev/null || rm -f "$$gs_t"; }; exec 8<&-; fi; \
-  if [ -z "$$gs_x" ]; then FLEET_HEAVY_SLOT="$$$$:$$(gs_start $$$$):$$gs_f"; export FLEET_HEAVY_SLOT; fi;
+FLEET_CI_SLICE ?= fleet-ci.slice
+unexport HEAVY_MEMORY HEAVY_CPUS FLEET_CI_SLICE guard_machine guard_size_mib guard_memory_mib guard_default_memory guard_over guard_caps_from guard_slice_cgroup guard_slice guard_caps guard_caps_at guard_cap_mib guard_slot
+override guard_caps_from = $(foreach v,HEAVY_MEMORY HEAVY_CPUS FLEET_CI_SLICE,$(if $(filter environment% command,$(origin $(v))),$(error REFUSING: $(v) comes from the $(origin $(v)), so the caller chose how much of this machine a run may take: set it in Makefile.local)))
+override guard_slice_cgroup = $(eval override guard_slice_cgroup := $(shell systemctl show -p ControlGroup --value '$(subst ','\'',$(FLEET_CI_SLICE))' 2>/dev/null < /dev/null))$(guard_slice_cgroup)
+override guard_slice = $(if $(guard_slice_cgroup), --cgroup-parent='$(subst ','\'',$(FLEET_CI_SLICE))')
+override guard_caps = $(guard_caps_from)$(if $(guard_memory_mib)$(guard_over),)--oom-score-adj=500 --memory='$(subst ','\'',$(HEAVY_MEMORY))' --memory-swap='$(subst ','\'',$(HEAVY_MEMORY))'$(guard_slice)$(if $(HEAVY_CPUS), --cpus='$(subst ','\'',$(HEAVY_CPUS))')
+# A job that splits its cap between containers (db-verify) reads it in MiB and caps each at a share.
+override guard_cap_mib = $(guard_memory_mib)
+override guard_caps_at = $(guard_caps_from)--oom-score-adj=500 --memory=$(strip $(1))m --memory-swap=$(strip $(1))m$(guard_slice)$(if $(HEAVY_CPUS), --cpus='$(subst ','\'',$(HEAVY_CPUS))')
+# guard_slot is `:`, so a repo recipe that starts with `$(guard_slot);` runs as written.
+override guard_slot = :
 
 # The test/build base. Matches requires-python (>=3.14) and .luxlint.toml [python].target,
 # so the suite runs on the interpreter the code targets (luxarch repo.python_version_consistent).
@@ -422,7 +189,7 @@ override REFUSE_IGNORED = $(if $(filter-out default,$(origin MAKE_COMMAND))$(sub
 
 ##@ Gates
 
-# luxarch:check-gate asset v9 - DO NOT edit this marker line; it is how repo.emitted_assets_current knows your copy is current. Re-emit with `luxarch --emit check-gate`.
+# luxarch:check-gate asset v15 - DO NOT edit this marker line; it is how repo.emitted_assets_current knows your copy is current. Re-emit with `luxarch --emit check-gate`.
 # ── The fleet gate: every leg runs, then the gate fails naming each red leg ───────────────────────
 # Emitted by `luxarch --emit check-gate`; it replaces a hand-written `check:` line. A gate written as a
 # prerequisite list (`check: … lint mypy test arch …`) stops at the FIRST failing leg: one ruff finding
@@ -461,34 +228,19 @@ override REFUSE_IGNORED = $(if $(filter-out default,$(origin MAKE_COMMAND))$(sub
 # tell neither from your own. `make -o check`, or `-o` in MAKEFLAGS in the environment, marks `check`
 # itself as made, so nothing here runs, and an untracked Makefile.local can say `.IGNORE`: neither
 # reaches a recipe. The emitted git hooks clear make's flags before they run it.
-# v3: the gate holds one of the machine's heavy-job slots (the guard-run block's `guard_slot`, v4) for
-# its whole run, so a full gate counts once against HEAVY_SLOTS and every scan and suite it starts runs
-# inside that slot instead of waiting for a second one. v7: it takes the slot before its two fatal
-# steps, so their full scans run inside it too: a gate waits for a slot once, and never holds one
-# while it waits for another.
 # Each leg ends with a `── make <leg>: <N>s` line, its wall time, so a slow gate says which leg holds
 # the time.
 # v7: the legs run at once, each in its own sub-make with its output in a file of its own, so the gate
 # takes as long as its slowest leg, not the sum of them. Each leg's output is printed whole, in
 # CHECK_LEGS order, as soon as it and every leg before it have finished, and the summary names every
 # red leg. A leg reads no terminal (its stdin is /dev/null).
-# v8: the legs share the memory of the gate's one slot (the guard-run block, v14). Each container a
-# leg runs is capped at HEAVY_LEG_MEMORY (half the slot's HEAVY_MEMORY unless Makefile.local sets
-# it, never more than the slot's HEAVY_MEMORY), and the gate runs at once only as many legs as fit
-# in HEAVY_MEMORY (HEAVY_MEMORY / HEAVY_LEG_MEMORY, at least 1: two by default). Each running leg holds one of those places, a lock
-# on a file in the gate's own run directory that the kernel frees when the leg's last process
-# exits; the next leg waits for a place in CHECK_LEGS order, and once it has waited a second says so
-# on stderr, naming the legs that hold the places (a leg's name goes as the leg ends, so a place a
-# process the ended leg started still holds reads as that). A leg only ever waits on a sibling leg
-# that runs, so no leg waits on itself or on the gate. The fatal steps run first and alone, at the whole
-# HEAVY_MEMORY; the legs read their cap from FLEET_HEAVY_LEG, which the gate exports after them.
-# v9: a heavy leg (CHECK_HEAVY_LEGS, `test` by default) waits for the legs already running to end,
-# then runs alone, capped at the whole slot's HEAVY_MEMORY, and the legs after it start when it
-# ends. A test suite sizes its workers from the cap it is given, so at half the slot it ran half the
-# workers and the gate took about 60% longer. The other legs still share the slot, so the caps of
-# everything a gate runs never pass HEAVY_MEMORY.
-# Under `make -n` nothing runs, so no place is taken and the printed commands show HEAVY_MEMORY.
-# Three gates at HEAVY_SLOTS 3 would otherwise run 18 containers, each capped at the whole HEAVY_MEMORY.
+# The gate counts no jobs and takes no lock: every leg starts at once. The kernel keeps a gate from
+# taking the machine. Each container a leg runs is capped at HEAVY_MEMORY (the guard-run block), and
+# on a machine with a `fleet-ci.slice` systemd slice every container a guard block starts runs
+# inside it, so together they stay within the slice's MemoryHigh and MemoryMax, and the app stacks
+# and their databases, outside the slice, are never the ones reclaimed or killed. On a Linux
+# machine without the slice (a cgroup v2 root and no slice cgroup) the gate says so once on stderr
+# before its legs: each container is then capped alone, and nothing bounds them together.
 # v7: a leg that passed is recorded against the tree it passed on, and not run again on that tree for
 # 24 hours: a second `make check` on the same commit (the land queue's retry of a red gate,
 # `make release` after the queue gated that commit) runs only the legs that have not passed there,
@@ -507,70 +259,211 @@ override REFUSE_IGNORED = $(if $(filter-out default,$(origin MAKE_COMMAND))$(sub
 # git's common directory (`<git dir>/luxarch-gate/`, shared by every worktree of the repository);
 # delete that directory to make every leg run again. The record's `git status` runs with
 # `core.fsmonitor=false` and descriptors 8 and 9 closed, so it starts no fsmonitor daemon (a
-# repository's `core.fsmonitor=true`, as macOS setups enable it) that would hold this gate's slot and
-# a leg's place for as long as the daemon lives. Each gate on a clean tree deletes the records
+# repository's `core.fsmonitor=true`, as macOS setups enable it) that would outlive
+# the gate. Each gate on a clean tree deletes the records
 # there that hold no pass from the last 24 hours. guard-version-check and honest run every time, and so
 # do two legs that are never recorded: `audit`, whose verdict depends on what it fetches as it runs
 # (the advisories, a released image), so an advisory published since its last pass makes the same
 # tree red, and `gitleaks`, which judges the HISTORY, not the tree: a secret committed and then
 # reverted leaves the tree it was committed on, and the history holds it. Under `make -n` nothing is
 # recorded or reused.
+# v12: `make land-gate` is the land queue's gate (its default where the Makefile has the target): this
+# gate, every refusal and leg the same, with the `test` leg replaced by the test block's
+# `test-affected` (test-block v20), which runs only the tests the change can reach and the whole suite
+# when it cannot tell. Only `make land-gate` given alone narrows it: `make check`, and a `check` any
+# other goal reaches, runs the whole suite. A makefile without the test block (no `land_test_leg`
+# set with `override` there) keeps `test`. What `test-affected` runs depends on the
+# change, not only the tree, so it has a record of its own (v15). The full suite runs in `make check` (release, and prod-deploy v8
+# before a deploy). The record's key also holds every value that narrows the test leg (PYTEST_ARGS,
+# TEST_SUITES, TEST_FILES, FILES, SUITE, as this make sees them), so a narrowed run never stands for
+# the whole one.
+# v13: `make land-gate` is every agent's close-out gate, and it runs only the legs the change can
+# reach. It reads the paths the branch changes: `git diff` from the merge base of HEAD and
+# LAND_GATE_BASE (a makefile setting: the test block's TEST_AFFECTED_BASE where the makefile sets it,
+# else `main`) to the working tree, plus untracked files. Each leg is then picked by a FIXED table:
+#   lint, arch, gitleaks, the test leg, and every leg the table does not name (a guard's parity)
+#       run whatever the change is: lint formats markdown, arch reads docs (playbooks, the CLAUDE.md
+#       pointer, every standard a rule cites), gitleaks judges history and every file, and the test
+#       leg is `test-affected` (the test block's, which picks the tests from the change itself, so a
+#       test that reads a doc still runs) or the whole `test`;
+#   mypy and audit are skipped only when EVERY changed path is documentation: a `*.md` or `*.rst`
+#       file anywhere, or a .png/.jpg/.jpeg/.gif/.svg/.webp file under docs/, AND the leg is the
+#       emitted guard-run leg, as make's database (`make -pRrq`) shows it: one rule whose only recipe
+#       line is `@$(GUARD_RUN) $(LUXLINT) --mypy` or `@$(GUARD_RUN) $(LUXAUDIT)`, no target-specific
+#       or pattern-specific variable, no prerequisite but another emitted guard-run leg (lint, mypy,
+#       arch, audit, each with no prerequisite of its own), GUARD_RUN the guard-run block's
+#       `override`, and the image one reference. luxlint's mypy reads Python and its configuration,
+#       luxaudit the dependency manifests, lockfiles, Python imports and released images: neither
+#       reads documentation. A leg of any other form (one that builds an image first, which can COPY
+#       a doc) runs, and the gate says why; a database it cannot read runs both. Audit also runs where
+#       `.luxaudit.toml` can declare vendored files (it names `vendored`, or holds an escape that can
+#       spell it) or cannot be read: luxaudit hashes every file a vendored manifest lists, a doc
+#       among them.
+# Every leg runs, and the gate says why, whenever the table cannot classify the change: a path of any
+# other kind (a Makefile, a lockfile, a template, source), a symlink or submodule, a path git quotes
+# (a control character or non-ASCII byte in it), no change at all, a base git cannot read or no merge
+# base, or a file git is told to hide changes to (assume-unchanged or skip-worktree). What git ignores
+# (Makefile.local, an `.env`) is not the branch's change. The gate prints the table's verdict before
+# the legs, each skipped leg in its place, and its summary names the legs that ran and those it
+# skipped. A skipped leg is never recorded: the next `make check` on that tree runs it, so a narrowed
+# run never stands for the whole gate. LAND_GATE_BASE from the environment or the command line is
+# refused: the caller would choose which legs run. `make check`, the whole gate, runs every leg: a
+# release preflight, a release and a deploy run it.
+# v14: a leg's sub-make inherits nothing from the gate: no variable the gate exports, and no value
+# the recipe's shell exports (each value the table's reader needs is given to that reader alone). The
+# gitleaks block asks each goal of the makefile on its own, so a leg the gate starts is a build it has
+# read; a leg run with a value of the gate's would be a build it could not read.
+# The gate reports progress while its legs run. Each leg's output still prints whole, under its own
+# heading, once the leg ends. Meanwhile the gate names each running leg's log (`tail -f` it), and every
+# GATE_PROGRESS_SECS seconds it prints one line per leg still running: its elapsed time and its log's
+# last line (the test leg's is pytest's progress). The progress lines change no verdict, leg or exit.
+# A leg is running while it has written no result file and its process is still the gate's own child
+# (read from /proc where the system has it): a process id alone is not proof, because the kernel hands
+# an ended leg's id to the next process.
+# v15: a gate that ran to its end on a clean checkout, red or green, writes `.gate` beside the record of
+# its green legs: the commit, the legs that ran (a reused one among them) and the legs that failed.
+# `worktree.py ready` and `land` read it and refuse a branch no gate passed. A run the caller's environment narrowed
+# (PYTEST_ARGS, TEST_SUITES, TEST_FILES, FILES, SUITE) writes none, nor does one whose checkout was not
+# clean at its start and at its end, or whose HEAD moved; the gate then says NOT RECORDED and why. It is
+# written under the key as it is at the end: a guard image a leg pulled changes the key, not the tree.
+# v15: under `make land-gate` the tests that passed for a branch are not run again for the same code when
+# the land queue gates it. The queue commits the guards' three status files before it gates, so its tree
+# is never the branch's own; every other leg reads that new tree. A pass of the tests is kept for every
+# file of the commit but those three, with the legs, makefiles, build inputs and guard images of the tree's
+# own record, and it records the commit it passed at. Where no test names a status file, it stands (the
+# test selectors read none of them as a change, and the guards' ratchet judges them). Where a test names
+# one, it stands for a tree whose status files are its commit's; on a tree that differs from that commit
+# in the status files alone, `test-affected` runs again with LUXARCH_LAND_BASE and LUXARCH_GATE_PASSED_AT
+# set to that commit (never from the caller), so it runs the tests those files reach, not the branch's
+# whole selection. Less the commit an image is stamped with. A narrowed pass is kept for the merge base and the test map
+# its selection was read from, too: when either moved, another test may be selected, so it runs. A pass of
+# the whole suite (`test`, or a `test-affected` whose first lines say it could not narrow) stands for any
+# selection. The names of the files git ignores in the checkout are in the key as well, caches aside: a
+# test may read one the queue's clean checkout does not hold. `make check` takes neither: its own `test` is kept for the whole tree alone.
 
 # Setting: the legs, in order, set in the makefile. An app repo's are exactly these; a repo with more
 # legs (a guard's own parity suite) appends them. Removing one reds repo.makefile_canonical ----------
 CHECK_LEGS ?= lint mypy test arch audit gitleaks build-pins
 unexport CHECK_LEGS
-# Setting: the legs that run alone at the whole slot's memory (a test suite), set in the makefile.
-CHECK_HEAVY_LEGS ?= test
-unexport CHECK_HEAVY_LEGS
+# Setting: legs that run before the others, one at a time, and end the gate at the first red (v15): checks
+# of the whole repository that take seconds. Everything they check is in another leg too, so a makefile
+# that sets none tests no less. `worktree.py ready` runs them on the branch. Read from the makefile alone.
+# `lint`, `mypy`, `arch` and `audit` are left out: each stays red while a repo has standing guard reds, and
+# would end every gate before a test ran.
+GATE_FIRST ?=
+unexport GATE_FIRST
+override gate_first = $(if $(filter environment% command,$(origin GATE_FIRST)),,$(filter-out lint mypy arch audit,$(GATE_FIRST)))
+unexport gate_first
+# Setting: seconds between the gate's progress lines while legs run; 0 prints none ------------------
+GATE_PROGRESS_SECS ?= 60
+unexport GATE_PROGRESS_SECS
+# Setting: the branch `make land-gate` reads the change from (v13), the merge base with it to the working
+# tree: the test block's TEST_AFFECTED_BASE where the makefile sets it, else main ------------------
+LAND_GATE_BASE ?= $(if $(filter file override,$(origin TEST_AFFECTED_BASE)),$(TEST_AFFECTED_BASE),main)
+# Set (to 1) when this run is `make land-gate` given alone (v12): the only run that narrows the gate.
+override land_gate_alone = $(if $(and $(filter default,$(origin MAKECMDGOALS)),$(filter land-gate,$(MAKECMDGOALS)),$(filter 1,$(words $(MAKECMDGOALS)))),1)
+unexport land_gate_alone
+# The recipe reads it as LUXARCH_LAND_GATE_RUN, the `override` `land-gate` sets for its prerequisite
+# `check` alone, and only in a run that is `make land-gate` given alone: never a value from the
+# caller's environment or command line, and never an `override` of the flag a makefile writes (an
+# untracked Makefile.local), which `make check` would otherwise read. It is a make variable, never
+# exported: a leg's sub-make inherits nothing from the gate (v14).
+unexport LUXARCH_LAND_GATE_RUN
+# The legs this run takes: CHECK_LEGS, with `test` replaced by the test block's leg under `make land-gate`
+# alone (v12).
+override check_legs = $(if $(and $(land_gate_alone),$(filter override,$(origin land_test_leg)),$(filter test-affected,$(land_test_leg))),$(patsubst test,test-affected,$(CHECK_LEGS)),$(CHECK_LEGS))
+unexport check_legs
 # The guard images the record is keyed on (their image IDs, as the docker daemon holds them).
 override gate_images = $(sort $(foreach v,LUXARCH LUXLINT LUXAUDIT LUXARCH_IMAGE LUXLINT_IMAGE LUXAUDIT_IMAGE GITLEAKS_IMAGE,$($(v))))
 unexport gate_images
 # The build arguments the record is keyed on: BUILD_ARGS less the build's time stamp (both spellings).
 override gate_build_args = $(filter-out --build-arg=BUILD_TIMESTAMP=% --label=org.opencontainers.image.created=%,$(subst --label org.opencontainers.image.created=,--label=org.opencontainers.image.created=,$(subst --build-arg BUILD_TIMESTAMP=,--build-arg=BUILD_TIMESTAMP=,$(strip $(BUILD_ARGS)))))
 unexport gate_build_args
+# The same for a pass of the tests, less the commit an image is stamped with: the status commit moves it.
+override gate_test_args = $(filter-out --build-arg=BUILD_COMMIT=% --label=org.opencontainers.image.revision=%,$(subst --label org.opencontainers.image.revision=,--label=org.opencontainers.image.revision=,$(subst --build-arg BUILD_COMMIT=,--build-arg=BUILD_COMMIT=,$(gate_build_args))))
+unexport gate_test_args
+# The base `test-affected` reads the change from when LUXARCH_LAND_BASE names none.
+override gate_test_base = $(or $(strip $(TEST_AFFECTED_BASE)),$(strip $(LAND_GATE_BASE)))
+unexport gate_test_base
+# The values that narrow the test leg the record is keyed on (v12): a narrowed suite is another run.
+override gate_narrowing = $(foreach v,PYTEST_ARGS TEST_SUITES TEST_FILES FILES SUITE,$(v)=$(strip $($(v))))
+unexport gate_narrowing
+# Those of them the caller's environment or command line set (v15): such a run writes no `.gate`.
+override gate_narrowed = $(strip $(foreach v,PYTEST_ARGS TEST_SUITES TEST_FILES FILES SUITE,$(if $(filter environment% command,$(origin $(v))),$(if $(strip $($(v))),$(v)))))
+unexport gate_narrowed
 
 check: override MAKEOVERRIDES :=
 .PHONY: check
 check: ## THE fleet gate: runs every leg, then fails naming each red one
-	@$(foreach v,MAKEFLAGS GNUMAKEFLAGS,$(if $(filter command,$(origin $(v))),$(error REFUSING: $(v) is given as a command-line variable, so every leg would inherit flags this gate never saw: pass make's flags as flags)))$(if $(filter-out default,$(origin MAKE_COMMAND)),$(error REFUSING: MAKE_COMMAND is set by the $(origin MAKE_COMMAND), so a leg would not be make))$(if $(filter-out override,$(origin MAKEOVERRIDES)),$(error REFUSING: check's own `override MAKEOVERRIDES :=` is missing or changed, so a command-line variable would reach the legs: re-emit the gate))$(if $(subst $$(MAKE_COMMAND),,$(value MAKE)),$(error REFUSING: MAKE is $(value MAKE), not make's own $$(MAKE_COMMAND), so a leg would not be make))$(if $(and $(filter 1,$(words $(SHELL))),$(filter /bin/sh /usr/bin/sh /bin/bash /usr/bin/bash /bin/dash /usr/bin/dash /bin/zsh /usr/bin/zsh,$(SHELL))),,$(error REFUSING: SHELL is $(SHELL), not a POSIX shell that returns each leg's status))$(if $(or $(findstring i,$(filter-out -%,$(firstword $(MAKEFLAGS)))),$(findstring t,$(filter-out -%,$(firstword $(MAKEFLAGS)))),$(findstring e,$(filter-out -%,$(firstword $(MAKEFLAGS))))),$(error REFUSING: make -i ignores every failure, -t touches the legs instead of running them, and -e lets the environment override the makefile's tools (flags: $(filter-out -%,$(firstword $(MAKEFLAGS)))), so a red leg could pass: run make check without them))$(if $(findstring n,$(filter-out -%,$(firstword $(MAKEFLAGS)))),,$(if $(filter -I% --include-dir%,$(MAKEFLAGS)),$(error REFUSING: -I lets an included file (Makefile.local) come from another directory, into every leg: run make check without it))$(if $(filter --eval=%,$(MAKEFLAGS)),$(error REFUSING: --eval adds makefile text from the command line to every leg: put it in the makefile))$(if $(strip $(MAKEFILES)),$(error REFUSING: MAKEFILES ($(MAKEFILES)) reads other makefiles into every leg: unset it))$(foreach v,CHECK_LEGS MAKE MAKE_COMMAND SHELL .SHELLFLAGS,$(if $(filter environment% command,$(origin $(v))),$(error REFUSING: $(v) comes from the $(origin $(v)), so the caller chose how the legs run: set it in the makefile))))$(if $(strip $(CHECK_LEGS)),,$(error REFUSING: CHECK_LEGS is empty, so no leg would run))$(foreach v,$(filter-out PATH PPID SHELLOPTS BASHOPTS OPTIND UID EUID BASH_VERSINFO,$(.VARIABLES)),$(if $(filter command,$(origin $(v))),case '$(subst ','\'',$(v))' in ([0-9]*|*[!A-Za-z0-9_]*) ;; (*) unset '$(subst ','\'',$(v))';; esac; )) \
-	$(if $(value guard_slot),,$(error REFUSING: the gate holds a heavy-job slot from the guard-run block (v4), which this makefile does not define: paste luxarch --emit guard-run above it))$(if $(value guard_leg_fit),,$(error REFUSING: the gate shares its slot's memory among its legs with the guard-run block's HEAVY_LEG_MEMORY (v14), which this makefile does not define: re-emit luxarch --emit guard-run above it))$(if $(filter environment% command,$(origin HEAVY_LEG_MEMORY)),$(error REFUSING: HEAVY_LEG_MEMORY comes from the $(origin HEAVY_LEG_MEMORY), so the caller chose how much of this machine one leg may take: set it in Makefile.local))$(guard_slot); \
+	@$(foreach v,MAKEFLAGS GNUMAKEFLAGS,$(if $(filter command,$(origin $(v))),$(error REFUSING: $(v) is given as a command-line variable, so every leg would inherit flags this gate never saw: pass make's flags as flags)))$(if $(filter-out default,$(origin MAKE_COMMAND)),$(error REFUSING: MAKE_COMMAND is set by the $(origin MAKE_COMMAND), so a leg would not be make))$(if $(filter-out override,$(origin MAKEOVERRIDES)),$(error REFUSING: check's own `override MAKEOVERRIDES :=` is missing or changed, so a command-line variable would reach the legs: re-emit the gate))$(if $(subst $$(MAKE_COMMAND),,$(value MAKE)),$(error REFUSING: MAKE is $(value MAKE), not make's own $$(MAKE_COMMAND), so a leg would not be make))$(if $(and $(filter 1,$(words $(SHELL))),$(filter /bin/sh /usr/bin/sh /bin/bash /usr/bin/bash /bin/dash /usr/bin/dash /bin/zsh /usr/bin/zsh,$(SHELL))),,$(error REFUSING: SHELL is $(SHELL), not a POSIX shell that returns each leg's status))$(if $(or $(findstring i,$(filter-out -%,$(firstword $(MAKEFLAGS)))),$(findstring t,$(filter-out -%,$(firstword $(MAKEFLAGS)))),$(findstring e,$(filter-out -%,$(firstword $(MAKEFLAGS))))),$(error REFUSING: make -i ignores every failure, -t touches the legs instead of running them, and -e lets the environment override the makefile's tools (flags: $(filter-out -%,$(firstword $(MAKEFLAGS)))), so a red leg could pass: run make check without them))$(if $(findstring n,$(filter-out -%,$(firstword $(MAKEFLAGS)))),,$(if $(filter -I% --include-dir%,$(MAKEFLAGS)),$(error REFUSING: -I lets an included file (Makefile.local) come from another directory, into every leg: run make check without it))$(if $(filter --eval=%,$(MAKEFLAGS)),$(error REFUSING: --eval adds makefile text from the command line to every leg: put it in the makefile))$(if $(strip $(MAKEFILES)),$(error REFUSING: MAKEFILES ($(MAKEFILES)) reads other makefiles into every leg: unset it))$(foreach v,CHECK_LEGS MAKE MAKE_COMMAND SHELL .SHELLFLAGS $(if $(land_gate_alone),LAND_GATE_BASE),$(if $(filter environment% command,$(origin $(v))),$(error REFUSING: $(v) comes from the $(origin $(v)), so the caller chose how the legs run: set it in the makefile))))$(if $(strip $(CHECK_LEGS)),,$(error REFUSING: CHECK_LEGS is empty, so no leg would run))$(foreach v,$(filter-out PATH PPID SHELLOPTS BASHOPTS OPTIND UID EUID BASH_VERSINFO,$(.VARIABLES)),$(if $(filter command,$(origin $(v))),case '$(subst ','\'',$(v))' in ([0-9]*|*[!A-Za-z0-9_]*) ;; (*) unset '$(subst ','\'',$(v))';; esac; )) \
+	$(if $(and $(value guard_slice),$(wildcard /sys/fs/cgroup/cgroup.controllers)),$(if $(guard_slice),,printf '%s\n' 'make check: this machine has no $(subst ','\'',$(FLEET_CI_SLICE)) (systemd gives it no cgroup: systemctl show -p ControlGroup $(subst ','\'',$(FLEET_CI_SLICE))), so each container is capped alone and nothing bounds them together: install it (luxarch --doc FLEET-AGENT-CONDUCT-STANDARD, "Shared machine")' >&2;)) \
 	$(MAKE) --no-print-directory guard-version-check || exit 2; $(MAKE) --no-print-directory honest || exit 2; \
-	D=$$(mktemp -d) || exit 2; pids=; slots=; trap 'trap "" HUP INT TERM; [ -z "$$pids" ] || kill $$pids 2>/dev/null || :; rm -rf "$$D"' EXIT; trap 'trap "" HUP INT TERM; exit 1' HUP INT TERM; \
-	gl_k=; $(if $(guard_dry),,FLEET_HEAVY_LEG=$(guard_leg_cap); export FLEET_HEAVY_LEG; gl_k=$(guard_leg_fit); gl_m=$(or $(guard_leg_env),$(guard_memory_mib));) \
-	gl_fl=; if command -v flock >/dev/null 2>&1 && flock --version 2>/dev/null | grep -q util-linux; then gl_fl=1; fi; \
-	gl_take() { if [ -n "$$gl_fl" ]; then flock -n -E 75 8; else python3 -I -c "import fcntl,os,sys; sys.excepthook=lambda t,v,b: os._exit(75 if t is BlockingIOError else 2); fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)"; fi; }; \
-	gl_place() { gl_w=; while :; do gl_j=1; while [ "$$gl_j" -le "$$gl_k" ]; do [ -f "$$D/leg.$$gl_j" ] || : > "$$D/leg.$$gl_j" || exit 2; \
-	    exec 8<"$$D/leg.$$gl_j"; gl_r=0; gl_take || gl_r=$$?; if [ "$$gl_r" = 0 ]; then printf 'make %s\n' "$$1" > "$$D/leg.$$gl_j.who"; return 0; fi; exec 8<&-; \
-	    [ "$$gl_r" = 75 ] || { echo "REFUSING: could not lock a leg's place in the gate with flock(1) or python3 (exit $$gl_r)" >&2; exit 2; }; gl_j=$$((gl_j + 1)); done; \
-	  if [ -z "$$gl_w" ]; then gl_w=0; elif [ "$$gl_w" = 0 ]; then gl_w=1; gl_h=; gl_j=1; while [ "$$gl_j" -le "$$gl_k" ]; do gl_o=; [ ! -f "$$D/leg.$$gl_j.who" ] || read -r gl_o < "$$D/leg.$$gl_j.who" || :; gl_h="$$gl_h$${gl_h:+, }$${gl_o:-a process an ended leg left running}"; gl_j=$$((gl_j + 1)); done; \
-	    printf '%s: make %s waits for a leg to end (this gate'"'"'s slot, %s MiB, holds %s at HEAVY_LEG_MEMORY %s MiB each; running: %s)\n' '$(subst ','\'',make check in $(CURDIR))' "$$1" "$$gl_m" "$$gl_k" "$$FLEET_HEAVY_LEG" "$$gl_h" >&2; fi; \
-	  sleep 1; done; }; \
-	gate_key() { s=$$(git -c core.fsmonitor=false status --porcelain --untracked-files=all 2>/dev/null 8<&- 9<&-) && [ -z "$$s" ] && t=$$(git rev-parse -q --verify 'HEAD^{tree}' 2>/dev/null) && c=$$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) && k=$$({ printf '%s\n' "$$t" '$(subst ','\'',$(CHECK_LEGS))' 'OS_UPGRADE_DATE=$(subst ','\'',$(OS_UPGRADE_DATE))' 'BUILD_ARGS=$(subst ','\'',$(gate_build_args))'; $(if $(strip $(gate_images)),docker image inspect --format '{{.Id}}' -- $(foreach i,$(gate_images),'$(subst ','\'',$(i))') 2>&1 < /dev/null || :;) cat -- $(foreach f,$(MAKEFILE_LIST),'$(subst ','\'',$(f))'); } | git hash-object --stdin) && printf '%s/luxarch-gate/%s\n' "$$c" "$$k"; }; \
-	R=; case '$(filter-out -%,$(firstword $(MAKEFLAGS)))' in *n*) ;; *) R=$$(gate_key) || R=;; esac; \
-	i=0; for leg in $(CHECK_LEGS); do \
+	D=$$(mktemp -d) || exit 2; pids=; slots=; running=; trap 'trap "" HUP INT TERM; [ -z "$$pids" ] || kill $$pids 2>/dev/null || :; rm -rf "$$D"' EXIT; trap 'trap "" HUP INT TERM; exit 1' HUP INT TERM; \
+	gate_in() { printf '%s\n' '$(subst ','\'',$(CHECK_LEGS))' 'OS_UPGRADE_DATE=$(subst ','\'',$(OS_UPGRADE_DATE))' "BUILD_ARGS=$$1" 'NARROWING=$(subst ','\'',$(gate_narrowing))'; $(if $(strip $(gate_images)),docker image inspect --format '{{.Id}}' -- $(foreach i,$(gate_images),'$(subst ','\'',$(i))') 2>&1 < /dev/null || :;) cat -- $(foreach f,$(MAKEFILE_LIST),'$(subst ','\'',$(f))'); }; \
+	gate_key() { s=$$(git -c core.fsmonitor=false status --porcelain --untracked-files=all 2>/dev/null 8<&- 9<&-) && [ -z "$$s" ] && t=$$(git rev-parse -q --verify 'HEAD^{tree}' 2>/dev/null) && c=$$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) && k=$$({ printf '%s\n' "$$t"; gate_in '$(subst ','\'',$(gate_build_args))'; } | git hash-object --stdin) && printf '%s/luxarch-gate/%s\n' "$$c" "$$k"; }; \
+	test_key() { c=$$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) && t=$$(git ls-tree -r --full-tree HEAD 2>/dev/null | awk -F '\t' '$$2 !~ /^[.]lux(arch|lint|audit)-status[.]json$$/') && [ -n "$$t" ] && k=$$({ printf 'tests\n%s\n' "$$t"; git -c core.fsmonitor=false ls-files --others --ignored --exclude-standard --directory 2>/dev/null 8<&- 9<&- | grep -vE '(^|/)([.]claude|__pycache__|htmlcov|[.](pytest|ruff|mypy)_cache)/|[.]pyc$$|(^|/)[.]coverage[^/]*$$'; gate_in '$(subst ','\'',$(gate_test_args))'; } | git hash-object --stdin) && printf '%s/luxarch-gate/%s\n' "$$c" "$$k"; }; \
+	pick_key() { b=$${LUXARCH_LAND_BASE:-}; [ -n "$$b" ] || b='$(subst ','\'',$(gate_test_base))'; case "$$b" in ''|-*) return 1;; esac; b=$$(git rev-parse -q --verify "$$b^{commit}" 2>/dev/null) && b=$$(git merge-base HEAD "$$b" 2>/dev/null) && c=$$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) && m=$$({ cat -- "$$c/luxarch-test-map.json" 2>/dev/null || echo none; } | git hash-object --stdin) && printf 'test-affected.%s.%s\n' "$$b" "$$m"; }; \
+	gc=$$(git rev-parse -q --verify HEAD 2>/dev/null) || gc=; R=; case '$(filter-out -%,$(firstword $(MAKEFLAGS)))' in *n*) ;; *) R=$$(gate_key) || R=; [ -n "$$R" ] || printf '%s\n' 'gate: this checkout has uncommitted changes (or git cannot read it), so this run is not recorded; worktree.py ready and land take only a recorded one: commit, then run it' >&2;; esac; \
+	T=; P=; if [ -n "$$R" ]; then T=$$(test_key) || T=; P=$$(pick_key) || P=; fi; \
+	passed_at() { case "$$1" in audit|gitleaks) return 0;; test-affected) ;; *) find "$$R/$$2" -mmin -1440 2>/dev/null;; esac; [ "$$G" = land-gate ] && [ -n "$$T" ] || return 0; for m in $$(t_marks "$$1"); do ! t_same "$$m" || printf '%s\n' "$$m"; done; }; \
+	t_marks() { case "$$1" in test|test-affected) find "$$T/test" -mmin -1440 2>/dev/null;; esac; [ "$$1" != test-affected ] || [ -z "$$P" ] || find "$$T/$$P" -mmin -1440 2>/dev/null; }; \
+	t_named() { git grep -lE 'lux(arch|lint|audit)-status|-status.{0,2}json' HEAD 2>/dev/null | grep -qE '[:/](tests?/|test_[^/]*$$|conftest[.]py$$)'; }; \
+	t_at() { c=$$(head -n 1 "$$1" 2>/dev/null) && case "$$c" in ''|-*) return 1;; esac && c=$$(git rev-parse -q --verify "$$c^{commit}" 2>/dev/null) && d=$$(git -c core.quotepath=on diff --name-only --no-renames --no-ext-diff --no-textconv --no-relative "$$c" HEAD -- 2>/dev/null) && [ -z "$$(printf '%s\n' "$$d" | grep -vxE '[.]lux(arch|lint|audit)-status[.]json' | sed '/^$$/d')" ] && printf '%s %s\n' "$$c" "$$(printf '%s' "$$d" | grep -c . || :)"; }; \
+	t_same() { ! t_named || { a=$$(t_at "$$1") && [ "$${a#* }" = 0 ]; }; }; \
+	t_since() { [ "$$G" = land-gate ] && [ -n "$$T" ] && t_named || return 1; for m in $$(t_marks test-affected); do a=$$(t_at "$$m") || continue; printf '%s\n' "$${a% *}"; return 0; done; return 1; }; \
+	G=check; S=; W=; if [ '$(if $(and $(land_gate_alone),$(filter override,$(origin LUXARCH_LAND_GATE_RUN))),$(LUXARCH_LAND_GATE_RUN))' = 1 ]; then G=land-gate; lg_b='$(subst ','\'',$(LAND_GATE_BASE))'; lg_v=; lg_mb=; \
+	  case "$$lg_b" in ''|-*) W="LAND_GATE_BASE ($$lg_b) is not a branch name";; *) \
+	    if lg_mb=$$(git rev-parse -q --verify "$$lg_b^{commit}" 2>/dev/null 8<&- 9<&-) && lg_mb=$$(git merge-base HEAD "$$lg_mb" 2>/dev/null 8<&- 9<&-) && lg_h=$$(git -c core.fsmonitor=false ls-files -v --full-name -- :/ 2>/dev/null 8<&- 9<&-) && lg_p=$$(git -c core.quotepath=on -c core.fsmonitor=false diff --raw --no-abbrev --no-renames --no-color --no-ext-diff --no-relative --ignore-submodules=none "$$lg_mb" -- 2>/dev/null 8<&- 9<&-) && lg_u=$$(git -c core.quotepath=on -c core.fsmonitor=false ls-files --others --exclude-standard --full-name -- :/ 2>/dev/null 8<&- 9<&-); then \
+	      lg_h=$$(printf '%s\n' "$$lg_h" | awk '/^(S|[abcdefghijklmnopqrstuvwxyz]) / { print substr($$0, 3); exit }'); \
+	      if [ -n "$$lg_h" ]; then W="git is told to hide changes to $$lg_h (assume-unchanged or skip-worktree)"; \
+	      else lg_v=$$({ printf '%s\n' "$$lg_p"; printf '%s\n' "$$lg_u" | sed '/^$$/d; s/^/? /'; } | awk '$$0 == "" { next } { p = ""; k = 1 } substr($$0, 1, 1) == ":" && (t = index($$0, "\t")) { p = substr($$0, t + 1); k = (substr($$0, 2, 6) " " substr($$0, 9, 6)) ~ /1[26]0000/ } substr($$0, 1, 2) == "? " { p = substr($$0, 3); k = 0 } { n++ } !k && p !~ /^"/ && (p ~ /[.](md|rst)$$/ || p ~ /^docs[/].*[.](png|jpg|jpeg|gif|svg|webp)$$/) { d = 1; next } { o = 1; if (f == "") f = (p == "" ? $$0 : p) } END { printf "%s %d %s\n", (o ? "other" : (d ? "docs" : "none")), n, f }'); fi; \
+	    else W="the change cannot be read against $$lg_b (git cannot read it, or HEAD has no merge base with it)"; fi;; esac; \
+	  lg_n=$$(printf '%s' "$$lg_v" | awk '{ print $$2 + 0 }'); lg_f=$$(printf '%s' "$$lg_v" | cut -d ' ' -f 3-); \
+	  case "$$lg_v" in docs\ *) lg_r=$$($(MAKE) -pRrq --no-print-directory -- .luxarch-land-gate-database < /dev/null 2>/dev/null | lg_i_mypy='$(subst ','\'',$(LUXLINT))' lg_i_audit='$(subst ','\'',$(LUXAUDIT))' lg_gr='$(origin GUARD_RUN)' awk 'BEGIN { want["mypy"] = "@$$(GUARD_RUN) $$(LUXLINT) --mypy"; want["audit"] = "@$$(GUARD_RUN) $$(LUXAUDIT)"; img["mypy"] = ENVIRON["lg_i_mypy"]; img["audit"] = ENVIRON["lg_i_audit"]; ok["@$$(GUARD_RUN) $$(LUXLINT)"] = 1; ok["@$$(GUARD_RUN) $$(LUXARCH)"] = 1; ok[want["mypy"]] = 1; ok[want["audit"]] = 1 } /^# Make data base/ { db = 1 } /^# No pattern-specific variable values/ { nopat = 1 } /^# Files/ { files = 1; next } !files { next } $$0 == "" { cur = ""; skip = 0; next } $$0 == "# Not a target:" { skip = 1; next } substr($$0, 1, 1) == "\t" { if (cur != "") { nr[cur]++; rec[cur] = substr($$0, 2) } next } substr($$0, 1, 1) == "#" { next } !skip && match($$0, /^[^:#= \t]+:/) { t = substr($$0, 1, RLENGTH - 1); lines[t]++; r = substr($$0, RLENGTH + 1); if (r ~ /^:/ || r ~ /=/) bad[t] = 1; else { pre[t] = r; cur = t } next } END { if (!db || !files) { print "unread"; exit } for (t in want) { why = ""; if (!nopat) why = "the makefile sets pattern-specific variables"; else if (lines[t] != 1 || bad[t] || nr[t] != 1 || rec[t] != want[t]) why = "its rule is not the emitted guard-run leg (" want[t] ", nothing else in its rule)"; else if (ENVIRON["lg_gr"] != "override") why = "GUARD_RUN is not the override of the guard-run block"; else if (img[t] !~ /^[A-Za-z0-9][A-Za-z0-9._:\/@-]*$$/) why = "its image is not one image reference"; else { n = split(pre[t], P, /[ \t|]+/); for (i = 1; i <= n; i++) { q = P[i]; if (q == "") continue; if (lines[q] != 1 || bad[q] || nr[q] != 1 || !(rec[q] in ok) || pre[q] ~ /[^ \t]/) why = "its prerequisite " q " is not an emitted guard-run leg" } } if (why == "") print "skip " t; else print "run " t " " why ", so nothing shows what it reads" } }'); lg_a=; if [ -e .luxaudit.toml ] || [ -L .luxaudit.toml ]; then lg_a=0; grep -qs -e vendored -e '\\' -- .luxaudit.toml < /dev/null 8<&- 9<&- || lg_a=$$?; case "$$lg_a" in 0) lg_a=".luxaudit.toml can declare vendored files (it names vendored, or holds an escape that can spell it), and luxaudit hashes every file a vendored manifest lists, a doc among them";; 1) lg_a=;; *) lg_a=".luxaudit.toml cannot be read, and it can declare vendored files, which luxaudit hashes, a doc among them";; esac; fi; [ -z "$$lg_a" ] || lg_r=$$(printf '%s\n' "$$lg_r" | awk -v w="$$lg_a" '$$1 == "skip" && $$2 == "audit" { print "run audit " w; next } { print }'); \
+	    case "$$lg_r" in skip\ *|run\ *) S=$$(printf '%s\n' "$$lg_r" | awk '$$1 == "skip" { printf " %s", $$2 }'); printf '%s\n' "$$lg_r" | awk '$$1 == "run" { l = $$2; $$1 = ""; $$2 = ""; sub(/^ +/, ""); printf "make land-gate: %s runs on this documentation-only change: %s (the table: check-gate v13)\n", l, $$0 }'; [ -n "$$S" ] || W="neither mypy nor audit can be skipped (above)";; *) W="make's database could not be read, so nothing shows what mypy and audit read";; esac;; other\ *) W="$$lg_f is not documentation, so any leg can read it";; none\ *) W="the branch changes nothing against $$lg_b, so nothing shows which legs it can reach";; esac; \
+	  if [ -n "$$S" ]; then printf 'make land-gate: the %s path(s) the branch changes against %s (merge base %s) are all documentation (*.md, *.rst, an image under docs/), which the emitted guard-run mypy and audit legs do not read: skipped:%s; every other leg runs (the table: check-gate v13)\n' "$$lg_n" "$$lg_b" "$$(printf '%s' "$$lg_mb" | cut -c1-12)" "$$S"; \
+	  else printf 'make land-gate: every leg runs: %s (the table: check-gate v13)\n' "$$W"; fi; fi; \
+	first=; fran=; fpassed=; for fl in $(gate_first); do n=$$(printf '%s' "$$fl" | tr -c 'A-Za-z0-9_.-' '_'); fran="$$fran $$fl"; \
+	  if [ -n "$$R" ] && [ -n "$$(find "$$R/$$n" -mmin -1440 2>/dev/null)" ]; then printf '\n── make %s: passed on this tree, not run again\n' "$$fl"; continue; fi; \
+	  printf '\n── make %s (it runs first)\n' "$$fl"; if $(MAKE) --no-print-directory "$$fl" < /dev/null; then fpassed="$$fpassed $$n"; else first=" $$fl"; break; fi; done; \
+	i=0; for leg in $(check_legs); do [ -z "$$first" ] || break; \
 	  i=$$((i + 1)); n=$$(printf '%s' "$$leg" | tr -c 'A-Za-z0-9_.-' '_'); \
-	  if [ -n "$$R" ] && [ "$$leg" != audit ] && [ "$$leg" != gitleaks ] && [ -n "$$(find "$$R/$$n" -mmin -1440 2>/dev/null)" ]; then slots="$$slots -"; continue; fi; \
-	  hv=; if [ -n "$$gl_k" ]; then case ' $(strip $(CHECK_HEAVY_LEGS)) ' in (*" $$leg "*) hv=1; wait $$pids 2>/dev/null || :;; esac; fi; \
-	  [ -n "$$hv" ] || [ -z "$$gl_k" ] || gl_place "$$leg"; \
-	  ( [ -z "$$hv" ] || FLEET_HEAVY_LEG=$$gl_m; started=$$(date +%s); rc=0; $(MAKE) --no-print-directory "$$leg" > "$$D/$$i.log" 2>&1 < /dev/null || rc=$$?; [ -z "$$gl_k" ] || [ -n "$$hv" ] || rm -f "$$D/leg.$$gl_j.who"; printf '%s %s\n' "$$rc" "$$(($$(date +%s) - started))" > "$$D/$$i.rc" ) & pids="$$pids $$!"; slots="$$slots $$!"; \
-	  [ -z "$$hv" ] || wait "$$!" 2>/dev/null || :; \
-	  [ -n "$$hv" ] || [ -z "$$gl_k" ] || exec 8<&-; \
+	  case " $$S " in *" $$leg "*) slots="$$slots +"; continue;; esac; \
+	  if [ -n "$$R" ] && [ -n "$$(passed_at "$$leg" "$$n")" ]; then slots="$$slots -"; continue; fi; \
+	  na=; [ "$$leg" != test-affected ] || [ -z "$$R" ] || na=$$(t_since) || na=; \
+	  ( unset LUXARCH_GATE_PASSED_AT; started=$$(date +%s); rc=0; : > "$$D/$$i.log"; if [ -n "$$na" ]; then printf '── make %s: its tests passed at %s, whose tree is this one but for the guards'"'"' status files: it runs what they reach (check-gate v15)\n' "$$leg" "$$na" > "$$D/$$i.log"; fi; $(if $(filter test-affected,$(check_legs)),if [ -n "$$na" ]; then LUXARCH_LAND_BASE="$$na" LUXARCH_GATE_PASSED_AT="$$na" $(MAKE) --no-print-directory test-affected >> "$$D/$$i.log" 2>&1 < /dev/null || rc=$$?; else )$(MAKE) --no-print-directory "$$leg" >> "$$D/$$i.log" 2>&1 < /dev/null || rc=$$?$(if $(filter test-affected,$(check_legs)),; fi); printf '%s %s\n' "$$rc" "$$(($$(date +%s) - started))" > "$$D/$$i.rc" ) & pids="$$pids $$!"; slots="$$slots $$!"; running="$$running $$i:$$!:$$leg"; \
 	done; \
-	set -- $$slots; failed=; passed=; reused=; i=0; for leg in $(CHECK_LEGS); do \
+	gp='$(subst ','\'',$(strip $(GATE_PROGRESS_SECS)))'; case "$$gp" in ''|*[!0-9]*) gp=0;; esac; gs=$$(date +%s); \
+	lg_alive() { [ ! -f "$$D/$$1.rc" ] || return 1; if [ -r "/proc/$$2/stat" ]; then [ "$$(sed 's/.*) [A-Za-z] //' "/proc/$$2/stat" 2>/dev/null | cut -d ' ' -f 1)" = "$$$$" ]; else kill -0 "$$2" 2>/dev/null; fi; }; \
+	progress() { now=$$(date +%s); for e in $$running; do ei=$${e%%:*}; ep=$${e#*:}; el=$${ep#*:}; ep=$${ep%%:*}; lg_alive "$$ei" "$$ep" || continue; et=$$((now - gs)); last=$$(tail -n 40 "$$D/$$ei.log" 2>/dev/null | tr -d '\r' | sed '/^[[:space:]]*$$/d' | tail -n 1 | cut -c 1-160); printf '── make %s: running %sm %ss · %s\n' "$$el" "$$((et / 60))" "$$((et % 60))" "$${last:-(no output yet)}"; done; }; \
+	if [ "$$gp" -gt 0 ] && [ -n "$$running" ]; then for e in $$running; do ei=$${e%%:*}; el=$${e#*:}; el=$${el#*:}; printf '── %s runs; its output so far: tail -f %s/%s.log\n' "$$el" "$$D" "$$ei"; done; fi; \
+	set -- $$slots; failed=$$first; passed=$$fpassed; tpassed=; reused=; skipped=; ran=$$fran; i=0; for leg in $(check_legs); do [ -z "$$first" ] || break; \
 	  i=$$((i + 1)); n=$$(printf '%s' "$$leg" | tr -c 'A-Za-z0-9_.-' '_'); p=$$1; shift; \
+	  case "$$p" in +|-) ;; *) if [ "$$gp" -gt 0 ]; then while lg_alive "$$i" "$$p"; do w=0; while [ "$$w" -lt "$$gp" ] && lg_alive "$$i" "$$p"; do sleep 1; w=$$((w + 1)); done; ! lg_alive "$$i" "$$p" || progress; done; fi;; esac; \
 	  printf '\n── make %s\n' "$$leg"; \
-	  if [ "$$p" = - ]; then reused="$$reused $$leg"; printf '── make %s: passed on this tree at %s, not run again\n' "$$leg" "$$(date -r "$$R/$$n" '+%F %T' 2>/dev/null || echo 'an earlier run')"; continue; fi; \
+	  if [ "$$p" = + ]; then skipped="$$skipped $$leg"; printf '── make %s: skipped: no path the branch changes can reach it (every one is documentation)\n' "$$leg"; continue; fi; ran="$$ran $$leg"; \
+	  if [ "$$p" = - ]; then reused="$$reused $$leg"; printf '── make %s: passed on this tree at %s, not run again\n' "$$leg" "$$(date -r "$$(passed_at "$$leg" "$$n" | head -n 1)" '+%F %T' 2>/dev/null || echo 'an earlier run')"; continue; fi; \
 	  wait "$$p" 2>/dev/null || :; rc=; secs=; [ ! -f "$$D/$$i.rc" ] || read -r rc secs < "$$D/$$i.rc"; \
 	  cat "$$D/$$i.log" 2>/dev/null || :; \
-	  if [ "$$rc" != 0 ]; then failed="$$failed $$leg"; elif [ "$$leg" != audit ] && [ "$$leg" != gitleaks ]; then passed="$$passed $$n"; fi; \
+	  if [ "$$rc" != 0 ]; then failed="$$failed $$leg"; elif [ "$$leg" != audit ] && [ "$$leg" != gitleaks ] && [ "$$leg" != test-affected ]; then passed="$$passed $$n"; fi; \
+	  if [ "$$rc" = 0 ]; then case "$$leg" in test) tpassed=test;; test-affected) tpassed=$$P; ! awk '/^── make test-affected: its tests passed at / { next } !/^test-affected: / { exit } /^test-affected: the whole suite/ { f = 1; exit } END { exit !f }' "$$D/$$i.log" || tpassed=test;; esac; fi; \
 	  printf '── make %s: %ss\n' "$$leg" "$${secs:-?}"; \
 	done; pids=; \
 	if [ -n "$$R" ] && [ -n "$$passed" ] && [ "$$(gate_key)" = "$$R" ] && mkdir -p "$$R"; then for n in $$passed; do : > "$$R/$$n"; done; fi; \
+	if [ -n "$$T" ] && [ -n "$$tpassed" ] && [ "$$(gate_key)" = "$$R" ] && [ "$$(test_key)" = "$$T" ] && { [ "$$tpassed" = test ] || [ "$$(pick_key)" = "$$tpassed" ]; } && mkdir -p "$$T"; then printf '%s\n' "$$gc" > "$$T/$$tpassed"; fi; \
+	case '$(filter-out -%,$(firstword $(MAKEFLAGS)))' in *n*) ;; *) gw=; gk=; if [ -z "$$R" ]; then gw='the checkout had uncommitted changes when it started'; elif [ -n '$(gate_narrowed)' ]; then gw='$(gate_narrowed) from the environment narrowed it: unset it'; elif [ "$$(git rev-parse -q --verify HEAD 2>/dev/null)" != "$$gc" ]; then gw='HEAD moved while it ran'; elif ! gk=$$(gate_key) || [ -z "$$gk" ]; then gw="a leg left files git sees as changes (remove them, or add them to .gitignore): $$(git -c core.fsmonitor=false status --porcelain --untracked-files=all 2>/dev/null 8<&- 9<&- | head -n 5 | tr '\n' ';')"; elif ! { mkdir -p "$$gk" && printf 'commit %s\nran%s\nfailed%s\n' "$$gc" "$$ran" "$$failed" > "$$gk/.gate.$$$$" && mv -f "$$gk/.gate.$$$$" "$$gk/.gate"; }; then gw='its record could not be written'; fi; [ -z "$$gw" ] || printf '\ngate: NOT RECORDED: %s. worktree.py ready and land will ask for this gate again\n' "$$gw" >&2;; esac; \
 	if [ -n "$$R" ]; then for d in "$${R%/*}"/*/; do [ ! -d "$$d" ] || [ -n "$$(find "$$d" -type f -mmin -1440 2>/dev/null)" ] || find "$$d" -depth -delete 2>/dev/null || :; done; fi; \
-	if [ -n "$$failed" ]; then printf '\n✗ make check FAILED:%s (every leg ran; each one is above)\n' "$$failed"; exit 1; fi; \
-	case '$(filter-out -%,$(firstword $(MAKEFLAGS)))' in *n*) printf '\nmake -n: the legs above were printed, not run, so make check gives no verdict\n'; exit 1;; esac; \
-	printf '\n✓ make check: every leg passed (%s)%s\n' '$(CHECK_LEGS)' "$${reused:+, on an earlier run on this tree:$$reused}"
+	if [ -n "$$first" ]; then printf '\n✗ make check FAILED:%s (every leg ran that runs first, up to this one; the others were not run)\n' "$$first"; exit 1; fi; \
+	if [ -n "$$failed" ]; then printf '\n✗ make check FAILED:%s (every leg ran%s; each one is above)\n' "$$failed" "$${skipped:+ that the change can reach; skipped:$$skipped}"; exit 1; fi; \
+	case '$(filter-out -%,$(firstword $(MAKEFLAGS)))' in *n*) printf '\nmake -n: the legs above were printed, not run, so make %s gives no verdict\n' "$$G"; exit 1;; esac; \
+	printf '\n✓ make %s: every leg passed (%s)%s%s\n' "$$G" "$${ran# }" "$${reused:+, on an earlier run on this tree:$$reused}" "$${skipped:+; skipped, as no path the change makes can reach them:$$skipped (make check runs them)}"
+
+# The close-out gate (v13): `make check` with only the legs the change can reach, its test leg the test
+# block's `test-affected`.
+.PHONY: land-gate
+land-gate: override LUXARCH_LAND_GATE_RUN = $(land_gate_alone)
+land-gate: check ## The close-out gate (and the land queue's): make check with only the legs the change can reach (every leg when it cannot tell)
+	@:
 
 # FLEET-ONBOARDING-STANDARD §5: proves the repo is ONBOARDED (all three guards wired and
 # honest, privacy wired, history clean). It never judges red/green: that is `check`, so a
@@ -653,7 +546,7 @@ audit-lock: ## Recompile requirements/audit.txt from the pyproject ranges (audit
 # or `mdformat` — either one formats with a config the gate does not check.
 format: ## Apply every canonical formatter in place (luxlint --format) — writes to host
 	@$(SKIP_NO_REGISTRY); \
-	docker run --rm --user $(REPO_UID):$(REPO_GID) -v $(CHECKOUT):/repo $(LUXLINT_IMAGE) --format
+	$(GUARD_RUN) --user $(REPO_UID):$(REPO_GID) $(LUXLINT_IMAGE) --format
 
 # The canonical pytest config is emitted by luxlint and run in the tail image — a local
 # pytest config is a red (test.no_local_pytest_config).
@@ -685,10 +578,9 @@ format: ## Apply every canonical formatter in place (luxlint --format) — write
 #   import, runpy, exec or subprocess can test the tree in the wheel's place;
 # - `coverage report --precision=2`: a whole-percent report rounds 89.5% up to "90%" and
 #   passes a floor of 90;
-# - a run alone holds one of the machine's heavy-job slots, and inside `check` shares the gate's;
-#   the suite's container is capped like every guard run (guard_slot, guard_caps).
+# - the suite's container is capped like every guard run (guard_caps).
 test: ## pytest against the INSTALLED package (canonical config), then the coverage ratchet
-	@set +e; $(SKIP_NO_REGISTRY); $(guard_slot); D=$$(mktemp -d); trap 'rm -rf "$$D"' EXIT; trap 'exit 130' INT TERM HUP; \
+	@set +e; $(SKIP_NO_REGISTRY); D=$$(mktemp -d); trap 'rm -rf "$$D"' EXIT; trap 'exit 130' INT TERM HUP; \
 	$(GUARD_RUN) $(LUXLINT_IMAGE) --emit-config pytest > "$$D/pytest.ini" || exit 2; \
 	docker run --rm $(guard_caps) -v $(CHECKOUT):/repo:ro -w /repo -v "$$D":/out -e PYTHONDONTWRITEBYTECODE=1 $(TAIL_IMAGE) \
 	  sh -c '$(PIN_BUILD_TOOLS) && python -m build -q --no-isolation --wheel --outdir /out/wheel . >/dev/null' \
@@ -699,9 +591,9 @@ test: ## pytest against the INSTALLED package (canonical config), then the cover
 	         && export COVERAGE_CORE=sysmon COVERAGE_FILE=/out/.coverage \
 	         && python -m coverage run --branch --source=brother_ql -m pytest -c /out/pytest.ini --rootdir=/repo -p no:cacheprovider \
 	         && python -m coverage report --precision=2 > /out/coverage.txt'; rc=$$?; \
-	[ $$rc -ne 137 ] || echo "$@: the suite's container was killed (exit 137), most likely at its memory cap (HEAVY_MEMORY $(HEAVY_MEMORY)): raise HEAVY_MEMORY in Makefile.local, or lower HEAVY_SLOTS" >&2; \
+	[ $$rc -ne 137 ] || echo "$@: the suite's container was killed (exit 137), most likely at its memory cap (HEAVY_MEMORY $(HEAVY_MEMORY)): raise HEAVY_MEMORY in Makefile.local" >&2; \
 	[ $$rc -eq 0 ] || exit $$rc; \
-	c=0; docker run --rm -i -v $(CHECKOUT):/repo $(LUXLINT_IMAGE) --coverage-ratchet < "$$D/coverage.txt" > "$$D/ratchet.txt" || c=$$?; \
+	c=0; $(GUARD_RUN) -i $(LUXLINT_IMAGE) --coverage-ratchet < "$$D/coverage.txt" > "$$D/ratchet.txt" || c=$$?; \
 	sed -n '/coverage ratchet/,$$p' "$$D/ratchet.txt"; exit $$c
 
 ##@ Secrets
@@ -715,7 +607,7 @@ test: ## pytest against the INSTALLED package (canonical config), then the cover
 # Both targets fire on their own via the committed git hooks in hooks/ (core.hooksPath,
 # installed by `luxlint --emit-hooks | sh`): pre-commit runs gitleaks-staged, pre-push runs
 # gitleaks. That is the belt; `make check` is the braces.
-# luxarch:gitleaks asset v29 - DO NOT edit this marker line; it is how repo.emitted_assets_current knows your copy is current. Re-emit with `luxarch --emit gitleaks`.
+# luxarch:gitleaks asset v35 - DO NOT edit this marker line; it is how repo.emitted_assets_current knows your copy is current. Re-emit with `luxarch --emit gitleaks`.
 # ── The privacy gate: EVERY surface a commit publishes ──────────────────────────────────────────
 # Emitted by `luxarch --emit gitleaks`. Drop in verbatim.
 #
@@ -814,40 +706,38 @@ override GITLEAKS_IMAGE = $(if $(findstring /,$(LUXLINT)),$(dir $(LUXLINT)),zric
 # diff drops every path outside the directory git runs in. `log.follow=false`: the binary pass reads
 # one path per `git log`, which `log.follow` turns into following a rename to another file.
 # `core.fsmonitor=false`: a repository's `true` (or a hook) has the passes' `git ls-files` and
-# `git status` start an fsmonitor daemon, which inherits a gate's open slot and leg locks and holds
-# them for as long as it lives.
+# `git status` start an fsmonitor daemon, which inherits the gate's open descriptors and outlives
+# the gate.
 override GITLEAKS_GIT_CONFIG := GIT_CONFIG_COUNT=6 GIT_CONFIG_KEY_0=core.useReplaceRefs GIT_CONFIG_VALUE_0=false GIT_CONFIG_KEY_1=i18n.logOutputEncoding GIT_CONFIG_VALUE_1=UTF-8 GIT_CONFIG_KEY_2=core.bigFileThreshold GIT_CONFIG_VALUE_2=512m GIT_CONFIG_KEY_3=diff.relative GIT_CONFIG_VALUE_3=false GIT_CONFIG_KEY_4=log.follow GIT_CONFIG_VALUE_4=false GIT_CONFIG_KEY_5=core.fsmonitor GIT_CONFIG_VALUE_5=false
 override GITLEAKS_HISTORY_ENV := unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_GRAFT_FILE GIT_NAMESPACE GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_CEILING_DIRECTORIES GIT_DISCOVERY_ACROSS_FILESYSTEM; export $(GITLEAKS_GIT_CONFIG);
 .PHONY: gitleaks gitleaks-push gitleaks-staged gitleaks-commit-msg
 # make's own flags are what MAKEFLAGS holds before ` -- `: a variable's value after it can read like a flag.
-# Every container a scan runs is capped from the guard-run block (v14): at a gate leg's share of the
-# gate's slot inside `make check`, else at HEAVY_MEMORY. The scan runs one container at a time.
-# A makefile without the guard-run block has no caps to read, and its containers run uncapped.
-override gitleaks_caps = $(if $(value guard_caps),$(guard_caps))
+# Every container a scan runs is capped at HEAVY_MEMORY from the guard-run block. The scan runs one
+# container at a time.
+# A makefile without the guard-run block has no caps to read, and its containers run uncapped; one
+# that defines `guard_caps` and leaves it empty is refused.
+override gitleaks_caps = $(if $(strip $(value guard_caps)),$(guard_caps),$(if $(filter undefined,$(origin guard_caps)),,$(error REFUSING: guard_caps is defined and empty, so every scan container would run uncapped: re-emit luxarch --emit guard-run and do not set guard_caps again)))
 override gitleaks_space := $(subst x,,x x)
 override gitleaks_flags = $(subst :SP:, ,$(firstword $(subst :CUT:, ,$(subst $(gitleaks_space),:SP:,$(subst $(gitleaks_space)--$(gitleaks_space),:CUT:,x $(MAKEFLAGS))))))
 override gitleaks_refusals = $(foreach v,MAKEFLAGS GNUMAKEFLAGS,$(if $(filter command,$(origin $(v))),$(error REFUSING: $(v) is given as a command-line variable, so the scan would run under flags it never saw: pass make's flags as flags)))$(if $(or $(findstring i,$(filter-out -%,$(firstword $(MAKEFLAGS)))),$(findstring t,$(filter-out -%,$(firstword $(MAKEFLAGS))))),$(error REFUSING: make -i or -t would let a finding pass: run the scan without it))$(if $(filter --eval=% -I% --include-dir%,$(gitleaks_flags)),$(error REFUSING: --eval or -I adds makefile text from outside, which could set the identity allowance: run the scan without it))$(if $(strip $(MAKEFILES)),$(error REFUSING: MAKEFILES ($(MAKEFILES)) reads other makefiles before this one: unset it))$(foreach v,SHELL .SHELLFLAGS,$(if $(filter environment% command,$(origin $(v))),$(error REFUSING: $(v) comes from the $(origin $(v)), so the scan would run in another shell)))$(if $(filter environment% command,$(origin MAKEFILE_LIST)),$(error REFUSING: MAKEFILE_LIST comes from the $(origin MAKEFILE_LIST), so the identity pass would read other makefiles: unset it))$(if $(findstring n,$(filter-out -% %=%,$(firstword $(MAKEFLAGS)))),,$(if $(filter command,$(origin CURDIR)),$(error REFUSING: CURDIR is on the command line, so the scan would read another repository's history and report it as this one's: use make -C <dir>)))$(if $(filter 0,$(MAKELEVEL)),$(foreach v,LUXLINT LUXLINT_IMAGE,$(if $(filter environment% command,$(origin $(v))),$(error REFUSING: $(v) comes from the $(origin $(v)), so the caller chose the image that decides this scan: set it in the makefile or Makefile.local))))
 override gitleaks_no_waiver = if [ -e "$$D/t/.gitleaksignore" ]; then mv "$$D/t/.gitleaksignore" "$$(mktemp -d "$$D/t/gitleaksignore.XXXXXXXX")/"; fi;
 unexport gitleaks_refusals gitleaks_no_waiver gitleaks_flags gitleaks_space gitleaks_caps
-# The builds this makefile's image block declares, one `<context><TAB><Dockerfile>` line each, for
-# the working-tree pass: each image of IMAGES (or the one image) by the build core's `img_context` and
-# `img_dockerfile`, the mirror when MIRROR_VERSION is set, and each `--build-context <name>=<dir>` in
-# BUILD_ARGS (a named context reads its own `.dockerignore`, so its Dockerfile field is empty).
-override gitleaks_q = '$(subst ','\'',$(1))'
-override gitleaks_pair = printf '%s\t%s\n' $(call gitleaks_q,$(call img_context,$(1))) $(call gitleaks_q,$(call img_dockerfile,$(1)));
-override gitleaks_named = $(patsubst --build-context=%,%,$(filter --build-context=%,$(BUILD_ARGS))) $(patsubst --build-context:NEXT:%,%,$(filter --build-context:NEXT:%,$(join $(BUILD_ARGS),$(addprefix :NEXT:,$(wordlist 2,$(words $(BUILD_ARGS)),$(BUILD_ARGS))))))
-override gitleaks_declared = $(if $(value img_context),$(if $(IMAGE_LIST),$(foreach n,$(IMAGE_LIST),$(call gitleaks_pair,$(n))),$(call gitleaks_pair,))$(if $(strip $(MIRROR_VERSION)),$(call gitleaks_pair,MIRROR)))$(foreach x,$(strip $(gitleaks_named)),printf '%s\t\n' $(call gitleaks_q,$(patsubst $(firstword $(subst =, ,$(x)))=%,%,$(x)));)
-unexport gitleaks_q gitleaks_pair gitleaks_named gitleaks_declared
-# The working-tree pass's file work, in one process (python3 in the luxlint image, no network): `farm`
-# lays out a link for each path in `cand` (a `dir/` entry: every file under it) for BuildKit to judge,
-# and `copy` copies each path in `sent` out of the checkout, a link as a link and a file with its NUL
-# bytes stripped. Paths are bytes end to end. `builds` asks make which `docker build` / `buildx build`
+# The working-tree pass's make reading (python3 in the luxlint image, no network); what the builds it
+# finds send is laid out and copied by the gitleaks-context block, pasted below the gitleaks-objects
+# block (`luxarch --emit gitleaks-context`), which also holds the rest of this reader (`gitleaks_asker_py`,
+# run after the text below). `builds` asks make which `docker build` / `buildx build`
 # each target of each makefile git lists runs, and prints `B <context> <Dockerfile>` for each (`N <dir>
 # <Dockerfile>` for a named `--build-context`), repo-relative, and `U <Dockerfile>` for one whose
-# context it cannot read (an empty Dockerfile when that cannot be read either), and `S <Dockerfile>` for
+# context it cannot read (an empty Dockerfile when that cannot be read either), with `R <Dockerfile>
+# <makefile>: <target>` naming the recipe it is in (make is asked goal by goal for it), and `S <Dockerfile>` for
 # one the image block (v31) builds in its commit copy, after the `cd GITLEAKS-COMMIT-SNAPSHOT` its
 # `export_tree` prints under this dry run: that build sends only committed bytes, which history holds,
-# so it adds no working-tree read (a directory of that name in the checkout is read as a directory). make never sees the
+# so it adds no working-tree read (a directory of that name in the checkout is read as a directory).
+# The copy is credited only in a recipe make's database places between the image block's or the
+# artifact-image block's markers (v34), whose runtime guards keep each block's recipes its own: a
+# recipe of the repo's that calls `export_tree` may add a working-tree file to the copy before it
+# builds, so there the `cd` is unread. `A <makefile>: <target>` names the artifact-image block's
+# (v2) artifact build, which this dry run cannot read and the block scans with gitleaks at publish. make never sees the
 # repo's makefiles: it reads a mirror in which each is a rewritten copy (the MAKE variable renamed, `+`
 # prefixes dropped, so no recipe line runs under `-n`; every file make's MAKEFILE_LIST names, whatever
 # its name, and none it reads from outside the mirror) and every other entry links to the checkout,
@@ -857,40 +747,19 @@ unexport gitleaks_q gitleaks_pair gitleaks_named gitleaks_declared
 # printed command is split as the shell splits it (`cd <dir>` followed, shell keywords and wrappers such
 # as `timeout 900` read past, a command substitution one unreadable word, a docker build it still cannot
 # read an unreadable build), and a build's context is its one positional word, each valued flag's value skipped.
+# Each goal is asked alone (MAKECMDGOALS is that goal), the default goal with none, a name no rule makes
+# where `.DEFAULT` has a recipe; a goal whose dry run fails, or a makefile make generates as it reads
+# it, is unread, named. A pattern rule is asked for each name that instances it, each sub-make for its
+# goals with its `NAME=value` arguments, inherited variables and the environment make (`$(MAKE)` reads
+# as `make GITLEAKS_ENV=<hex>`) and the shell hand it: a `for` variable with each word, another shell
+# value as a stand-in and without it (unread where the stand-in reaches a build). Under `.ONESHELL`
+# each line is read in every directory the recipe may have moved to; what cannot be asked is unread.
+# A build that may run on the legacy builder (DOCKER_BUILDKIT not true by the line, the shell, make
+# or the caller; podman) reads the context's `.dockerignore` and each Dockerfile's own.
 override define gitleaks_stage_py
 import os, sys
 mode, w, d = sys.argv[1], os.fsencode(sys.argv[2]), os.fsencode(sys.argv[3])
-def names(f):
-    with open(os.path.join(d, f), "rb") as h:
-        return [n for n in h.read().split(b"\n") if n]
-def entry(p):
-    return os.path.islink(p) or os.path.isfile(p)
-if mode == "farm":
-    for p in names(b"cand"):
-        src, got = os.path.join(w, p.rstrip(b"/")), []
-        if p.endswith(b"/"):
-            for here, dirs, files in os.walk(src):
-                got += [os.path.relpath(os.path.join(here, n), w) for n in files + dirs if entry(os.path.join(here, n))]
-        elif entry(src):
-            got.append(p)
-        for q in got:
-            dst = os.path.join(d, b"s", q)
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            if not os.path.lexists(dst):
-                os.symlink(b"-", dst)
-elif mode == "copy":
-    for p in names(b"sent"):
-        src, dst = os.path.join(w, p), os.path.join(d, b"t", p)
-        if not entry(src):
-            continue
-        os.makedirs(os.path.dirname(dst), exist_ok=True)
-        if os.path.islink(src):
-            os.symlink(os.readlink(src), dst)
-            continue
-        with open(src, "rb") as i, open(dst, "wb") as o:
-            for chunk in iter(lambda: i.read(1 << 20), b""):
-                o.write(chunk.replace(b"\0", b""))
-elif mode == "builds":
+if mode == "builds":
     import posixpath, re, shlex, subprocess, tempfile, time
     from concurrent.futures import ThreadPoolExecutor
     wr = os.fsdecode(w)
@@ -901,8 +770,18 @@ elif mode == "builds":
     def mkfile(n):
         return n in ents or n.startswith("Makefile") or n.endswith(".mk")
     mks, need = set(), {wr}
+    with open(os.path.join(d, b"names"), "rb") as h:
+        listed = {os.fsdecode(n) for n in h.read().split(b"\0") if n}
+    held = set()  # each directory git lists a file under
+    for x in listed:
+        x = posixpath.dirname(x.rstrip("/"))
+        while x and x not in held:
+            held.add(x)
+            x = posixpath.dirname(x)
     for here, dirs, files in os.walk(wr):
-        dirs[:] = [x for x in dirs if x not in (".git", "node_modules", ".venv", "venv", "__pycache__")]
+        # a nested repository git lists no file of (a submodule, an agent's worktree) holds no makefile
+        # this checkout's make starts from; one a makefile includes is copied on demand
+        dirs[:] = [x for x in dirs if x not in (".git", "node_modules", ".venv", "venv", "__pycache__") and not (os.path.lexists(os.path.join(here, x, ".git")) and os.path.relpath(os.path.join(here, x), wr) not in held)]
         for f in files:
             if mkfile(f):
                 mks.add(os.path.join(here, f))
@@ -964,10 +843,13 @@ elif mode == "builds":
            "GIT_CONFIG_KEY_0": "safe.directory", "GIT_CONFIG_VALUE_0": "*"}
     drop = [os.geteuid() == 0]
     end = time.monotonic() + 240
-    def run(args, cwd, rel):
+    # `$(MAKE)` is `make GITLEAKS_ENV=<hex>`: the environment make hands that line (its exports, the
+    # target's own included), so a sub-make is asked under the variables it would get
+    submk = "GITLEAKS_SUBMAKE=make GITLEAKS_ENV=$(shell env -0 | od -An -v -tx1 | tr -d ' \\n')"
+    def run(args, cwd, rel, more=None, cvars=()):
         t = max(1, min(60, end - time.monotonic()))
-        a = ["make", *args, "GITLEAKS_SUBMAKE=make", "CURDIR=" + posixpath.join(wr, rel).rstrip("/")]
-        kw = dict(cwd=cwd, env=env, capture_output=True, text=True, errors="surrogateescape", timeout=t, check=False)
+        a = ["make", *args, *cvars, submk, "CURDIR=" + posixpath.join(wr, rel).rstrip("/")]
+        kw = dict(cwd=cwd, env={**env, **(more or {})}, capture_output=True, text=True, errors="surrogateescape", timeout=t, check=False)
         if drop[0]:
             try:
                 return subprocess.run(a, user=65534, group=65534, extra_groups=[], **kw)
@@ -976,9 +858,102 @@ elif mode == "builds":
         return subprocess.run(a, **kw)
     vf = set("-t --tag --target -f --file --platform --build-arg --output -o --label --cache-from --cache-to --secret --ssh --progress --builder --iidfile --metadata-file --network --build-context --shm-size --add-host --allow --annotation --attest --sbom --provenance --call --cgroup-parent --ulimit --memory -m --memory-swap --cpu-shares -c --cpu-period --cpu-quota --cpuset-cpus --cpuset-mems --isolation --security-opt --label-file --policy".split())
     gv = set("-H --host --context -c --config -l --log-level --tlscacert --tlscert --tlskey".split())
+    runs = set("run exec create start push pull tag rm rmi ps images inspect logs cp kill stop restart network volume login logout save load".split())
     found = set()
+    # where an unread build comes from, for the refusal to name: `<makefile>: <target>`, or the
+    # makefile alone when make could not be asked about it
+    whence = [""]
+    def unread(key):
+        found.add(("U", key))
+        found.add(("R", key, re.sub(r"[\x00-\x1f\x7f]", "?", whence[0])))
     # the image block's commit copy (v29): its builds send only committed bytes
     snap, incopy = "GITLEAKS-COMMIT-SNAPSHOT", "\0copy"
+    # v34: which emitted block each recipe a dry run prints is written in. The dry runs are asked
+    # with `--trace`, so before each recipe's lines make names the file, line and target it reads the
+    # recipe from (a prerequisite's, a dot-named target's, each its own). Only the lines of a recipe
+    # between the image block's or the artifact-image block's markers, which their runtime guards
+    # confine to the block, build in the copy as the block writes it; a recipe of the repo's own that
+    # calls `export_tree` can add a working-tree file to the copy before it builds, so there the `cd`
+    # into the copy is unread, as it is in a block recipe that a target- or pattern-specific value
+    # set outside the markers reaches. `artifact` (v2 and later) scans what ARTIFACT_BUILD writes
+    # before the image is built.
+    emit = [frozenset()]
+    marks = (("image", re.compile(r"# luxarch:image-block asset v(\d+) "), "# luxarch:image-block end"),
+             ("artifact", re.compile(r"# luxarch:artifact-image asset v(\d+) "), "# luxarch:artifact-image end"))
+    traced = re.compile(r"(.+?):(\d+): (?:update target|target) '(.*?)'(?: due to: .*| does not exist\.?)?")
+    setat = re.compile(r"# (?:makefile|'override' directive) \(from '(.*)', line (\d+)\)$")
+    def emitted_at(cwd, f, n):
+        # the blocks line n of makefile f is inside: each block's one marker and one end marker in f
+        try:
+            with open(os.path.join(cwd, f), encoding="utf-8", errors="surrogateescape") as h:
+                lines = h.read().split("\n")
+        except OSError:
+            return frozenset()
+        here = set()
+        for kind, start, end in marks:
+            s = [(i, int(m.group(1))) for i, x in enumerate(lines, 1) for m in [start.match(x)] if m]
+            e = [i for i, x in enumerate(lines, 1) if x.startswith(end)]
+            if len(s) == 1 and len(e) == 1 and s[0][0] < n < e[0]:
+                here.add(kind if kind == "image" or s[0][1] >= 2 else kind + "-v1")
+        return frozenset(here)
+    graphs = {}
+    def db_graph(db):
+        # from make's database: each target's prerequisites and where its recipe is written, and
+        # each target- and pattern-specific value with where it is set
+        if db not in graphs:
+            pre, where, tvals, pvals = {}, {}, [], []
+            for blk in db.split("\n# Files\n", 1)[-1].split("\n\n"):
+                ls = blk.strip("\n").split("\n")
+                m = rule.match(block(blk)[0])
+                for t in m.group(1).split() if m else ():
+                    pre.setdefault(t, set()).update(w for w in block(blk)[0][m.end():].split(";", 1)[0].split() if w != "|")
+                    for x in ls:
+                        r = re.match(r"#  recipe to execute \(from '(.*)', line (\d+)\):$", x)
+                        if r:
+                            where.setdefault(t, set()).add((r.group(1), int(r.group(2))))
+                for i, x in enumerate(ls[:-1]):
+                    r = setat.match(x)
+                    if r and tvar.match(ls[i + 1]):
+                        tvals.append((ls[i + 1].split(":", 1)[0].strip(), r.group(1), int(r.group(2))))
+            if "\n# Pattern-specific Variable Values\n" in db:
+                pat = None
+                sect = db.split("\n# Pattern-specific Variable Values\n", 1)[1]
+                for x in re.split(r"\n# (?:Directories|Implicit Rules|Files)\n", sect, maxsplit=1)[0].split("\n"):
+                    if re.fullmatch(r"\S.* :", x):
+                        pat = x[:-2].strip()
+                    r = setat.match(x)
+                    if r and pat:
+                        pvals.append((pat, r.group(1), int(r.group(2))))
+            graphs[db] = (pre, where, tvals, pvals)
+        return graphs[db]
+    def credited(ctx, key):
+        # the emitted blocks a recipe the dry run printed (key: the file, line and target `--trace`
+        # named) is written in: its target one this dry run reaches from its goals, make's database
+        # placing that target's one recipe there, and no target- or pattern-specific value set
+        # outside the markers reaching it (its own, or one it inherits from a target that reaches it)
+        if ctx is None or key is None:
+            return frozenset()
+        (db, cwd, goals), (f, n, t) = ctx, key
+        pre, where, tvals, pvals = db_graph(db)
+        if where.get(t) != {(f, n)}:
+            return frozenset()
+        def down(g):
+            seen, todo = set(), [g]
+            while todo:
+                x = todo.pop()
+                if x not in seen:
+                    seen.add(x)
+                    todo += pre.get(x, ())
+            return seen
+        reach = set().union(*(down(g) for g in goals)) if goals else set()
+        if t not in reach:
+            return frozenset()
+        up = {a for a in reach if t in down(a)}
+        if any(T in up and not emitted_at(cwd, F, N) for T, F, N in tvals) or any(
+                not emitted_at(cwd, F, N) and any(re.fullmatch(re.escape(P).replace("%", ".*", 1), a) for a in up)
+                for P, F, N in pvals):
+            return frozenset()
+        return emitted_at(cwd, f, n)
     def rel_of(p, cwd):
         if p.startswith("/"):
             for pre in (wr, top):
@@ -986,17 +961,46 @@ elif mode == "builds":
                     return posixpath.normpath(p[len(pre):].lstrip("/") or ".")
             return posixpath.normpath(p)
         return posixpath.normpath(posixpath.join(cwd, p))
+    def spelled(p):
+        # p (relative to the checkout) as its directories spell it. On a case-insensitive mount
+        # (Docker Desktop on macOS) `makefile` opens `Makefile`, as make finds it there; the mirror,
+        # on the container's case-sensitive filesystem, holds each file under its entry's own name
+        out = ""
+        for part in p.split("/"):
+            if part in ("", ".", ".."):
+                out = posixpath.join(out, part) if part else out
+                continue
+            try:
+                names = os.listdir(os.path.join(wr, out))
+            except OSError:
+                return p
+            if part not in names and os.path.lexists(os.path.join(wr, out, part)):
+                m = [n for n in names if n.casefold() == part.casefold()]
+                part = m[0] if len(m) == 1 else part
+            out = posixpath.join(out, part)
+        return posixpath.normpath(out) if out else p
+    home = os.path.realpath(wr)
+    def real(p):
+        # a path through a symlink is the file or directory it reaches, which the build reads; one
+        # that leaves the checkout is absolute, so the context is refused as outside it
+        r = os.path.realpath(os.path.join(home, p))
+        return "." if r == home else r[len(home) + 1:] if r.startswith(home + "/") else r
     def bad(x):
-        return any(c in x for c in "$`*?[") or x == ""
-    def build(words, cwd):
+        # an expansion, a glob, a placeholder another program fills (xargs' `{}`) or a stand-in
+        return any(c in x for c in "$`*?[{\x01") or x == ""
+    def build(words, cwd, legacy=False):
         i = 1
         while i < len(words) and words[i].startswith("-"):
             i += 2 if words[i] in gv else 1
         rest = words[i:]
+        # buildx always builds with BuildKit; podman is another builder, read as one that may not be
+        legacy = posixpath.basename(words[0]) == "podman" or legacy and rest[:1] != ["buildx"]
         if rest[:1] == ["build"]:
             rest = rest[1:]
         elif len(rest) > 1 and rest[0] in ("buildx", "image", "builder") and rest[1] == "build":
             rest = rest[2:]
+        elif rest[:1] and rest[0] in runs:
+            return None  # a command that builds nothing (`docker run … pnpm build`)
         else:
             return False
         pos, df, named, j = [], None, [], 0
@@ -1021,35 +1025,62 @@ elif mode == "builds":
             elif a == "-" or not a.startswith("-"):
                 pos.append(a)
             j += 1
-        if df == "-" or (len(pos) == 1 and ("://" in pos[0] or pos[0].startswith("git@"))):
+        if len(pos) == 1 and ("://" in pos[0] or pos[0].startswith("git@")):
             return True
         spelled = df if df is not None else posixpath.join(pos[0], "Dockerfile") if len(pos) == 1 else ""
         if cwd == incopy:
             found.add(("S", posixpath.normpath(spelled) if spelled else ""))
+            return True
+        if df == "-":  # a Dockerfile from stdin: which one it is cannot be read
+            unread("")
             return True
         if bad(spelled):
             key = ""
         elif cwd is None:
             key = posixpath.normpath(spelled)
         else:
-            key = rel_of(spelled, cwd)
+            key = real(rel_of(spelled, cwd))
         if cwd is None or len(pos) != 1 or pos[0] == "-" or bad(pos[0]):
-            found.add(("U", key))
+            unread(key)
             return True
-        ctx, dfr = rel_of(pos[0], cwd), key
+        # BuildKit reads `<Dockerfile>.dockerignore` by the name the build spells, a symlink's own
+        # name included, so a build's Dockerfile field is that spelling; `key` is the file it reaches
+        # the legacy builder reads only the context's `.dockerignore` (docker/cli, cli/command/image/
+        # build.go runBuild: `build.ReadDockerignore(contextDir)`), never `<Dockerfile>.dockerignore`:
+        # an empty Dockerfile field reads the context under each ignore file either builder may take
+        ctx, dfr = real(rel_of(pos[0], cwd)), "" if bad(spelled) or legacy else rel_of(spelled, cwd)
         found.add(("B", ctx, dfr))
         for n in named:
             v = n.split("=", 1)[1] if "=" in n else ""
             if v and "://" not in v and not v.startswith("docker-image:") and not v.startswith("oci-layout:"):
-                found.add(("N", "U" if bad(v) else rel_of(v, cwd), dfr))
+                found.add(("N", "U" if bad(v) else real(rel_of(v, cwd)), key))
+                if bad(v):
+                    found.add(("R", key, re.sub(r"[\x00-\x1f\x7f]", "?", whence[0])))
         return True
     keywords = {"then", "else", "elif", "do", "if", "while", "until", "{", "!"}
-    wrappers = {"env": {"-u", "-C", "-S"}, "exec": {"-a"}, "command": set(), "nohup": set(), "time": set(),
-                "sudo": {"-u", "-g", "-C", "-D", "-h", "-p", "-U"}, "nice": {"-n"},
+    def fresh():  # a shell: what it sets (None: unset), exports, loops over, and whether that is unknown
+        return {"v": {}, "x": set(), "blind": False, "loop": {}}
+    shs, curtext, legacy_env = [fresh()], [""], [False]  # its text; DOCKER_BUILDKIT may pick the legacy builder
+    wrappers = {"env": {"-u", "-C", "-S", "--chdir", "--unset", "--split-string"}, "exec": {"-a"}, "command": set(), "nohup": set(), "time": set(),
+                "sudo": {"-u", "-g", "-C", "-D", "-h", "-p", "-U", "--chdir"}, "nice": {"-n"},
                 "xargs": {"-I", "-n", "-P", "-L", "-d", "-E", "-s", "-a"}, "timeout": {"-s", "-k"}}
     def redir(t):
         return bool(t) and set(t) <= set("<>&|") and ("<" in t or ">" in t)
-    def flat(s):
+    def ansi_end(s, j):
+        # the index of the `'` that closes bash's `$'...'` opened at s[j] (backslash escapes inside)
+        j += 2
+        while j < len(s) and s[j] != "'":
+            j += 2 if s[j] == "\\" else 1
+        if j >= len(s):
+            raise ValueError("an ANSI-C quote never closes")
+        return j
+    def flat(s, subs):
+        # each command substitution stands in as one word, `$S<n>`, and its body goes to `subs[n]` to be
+        # read as a command of its own (a build inside one, `img=$(docker build -q ...)`, is a build), in
+        # the directory the segment holding it runs in. A
+        # substitution, backtick or quote that never closes raises: the line cannot be read
+        if "\x01" in s:
+            raise ValueError("the text holds the stand-in's marker")
         out, i, q = [], 0, ""
         while i < len(s):
             c = s[i]
@@ -1060,18 +1091,53 @@ elif mode == "builds":
             elif c == "\\" and i + 1 < len(s):
                 out.append(s[i:i + 2])
                 i += 2
+            elif not q and s.startswith("$'", i):
+                out.append("$S")
+                i = ansi_end(s, i) + 1
             elif s.startswith("$(", i) or c == "`":
-                j, depth = i + 1, 1
+                j = i + 1
                 if c == "`":
                     while j < len(s) and s[j] != "`":
-                        j += 1
+                        j += 2 if s[j] == "\\" else 1
+                    if j >= len(s):
+                        raise ValueError("a backtick never closes")
+                    # the shell drops one level of backslash from a backtick body before running it
+                    subs.append(re.sub(r"\\([`$\\])", r"\1", s[i + 1:j]))
                 else:
+                    # count the parentheses the shell counts: none inside quotes or after a backslash
+                    # (a sed pattern's `\(` or `'(every …'` is text, not a nested command)
+                    # each open paren keeps the quote it opened in: a nested `$(` starts unquoted and
+                    # its `)` returns to the quote around it; a plain `(` changes no quote
                     j += 1
-                    while j < len(s) and depth:
-                        depth += {"(": 1, ")": -1}.get(s[j], 0)
+                    sq, opened = "", [""]
+                    while j < len(s) and opened:
+                        d = s[j]
+                        if sq == "'":
+                            sq = "" if d == "'" else sq
+                        elif d == "\\":
+                            j += 1
+                        elif not sq and s.startswith("$'", j):
+                            j = ansi_end(s, j)
+                        elif s.startswith("$(", j):
+                            opened.append(sq)
+                            sq = ""
+                            j += 1
+                        elif d in "'\"":
+                            sq = "" if sq == d else (sq or d)
+                        elif not sq and d == "(":
+                            opened.append(None)
+                        elif not sq and d == ")":
+                            back = opened.pop()
+                            if back is not None:
+                                sq = back
                         j += 1
+                    if opened:
+                        raise ValueError("a command substitution never closes")
                     j -= 1
-                out.append("$S")
+                    subs.append(s[i + 2:j])
+                # numbered, so the body is read in the directory in force where it stands; marked
+                # with a control character no recipe holds, so no shell variable reads as one
+                out.append(f"\x01S{len(subs) - 1}\x01")
                 i = j + 1
             else:
                 if c in "'\"":
@@ -1079,18 +1145,28 @@ elif mode == "builds":
                 out.append(c)
                 i += 1
         return "".join(out)
+    shells = {"sh", "bash", "dash", "zsh", "ksh"}
     def line(text, cwd):
+        subs, done = [], set()
         try:
-            lx = shlex.shlex(flat(text), posix=True, punctuation_chars=";&|()<>")
+            lx = shlex.shlex(flat(text, subs), posix=True, punctuation_chars=";&|()<>")
             lx.whitespace_split = True
             lx.commenters = ""
             toks = list(lx)
         except ValueError:
-            if "build" in text:
-                found.add(("U", ""))
-            return
+            if "build" in text or "bake" in text:
+                unread("")
+            return None
         stack, seg, cur = [], [], cwd
         def seg_done(seg, cur):
+            # each substitution in this segment runs before its command, in the directory in force here
+            for t in seg:
+                for n in re.findall("\x01S(\\d+)\x01", t):
+                    if int(n) >= len(subs):
+                        unread("")
+                    elif int(n) not in done:
+                        done.add(int(n))
+                        line(subs[int(n)], cur)
             k, out = 0, []
             while k < len(seg):
                 t = seg[k]
@@ -1102,44 +1178,130 @@ elif mode == "builds":
                     out.append(t)
                     k += 1
             words = list(out)
+            here = cur  # the directory this command runs in (a wrapper may change it for it alone)
+            pre, blind, st = [], False, shs[0]  # its `NAME=value` prefixes; an environment it cannot know
             while out:
-                if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", out[0]) or out[0] in keywords:
+                if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", out[0]):
+                    pre.append(tuple(out.pop(0).split("=", 1)))
+                elif out[0] in keywords:
                     out.pop(0)
                 elif out[0] in wrappers:
                     wrap = out.pop(0)
+                    blind = blind or wrap == "sudo"
                     while out and out[0].startswith("-"):
                         flag = out.pop(0)
+                        gone = (out[0] if flag in ("-u", "--unset") and out else flag[8:] if flag.startswith("--unset=")
+                                else flag[2:] if re.fullmatch(r"-u[^-].*", flag) else None)
+                        if wrap == "env" and gone:
+                            pre.append((gone, None))  # `env -u NAME`: NAME unset
+                        else:  # `env -i`, `-S`: what the command gets is not read
+                            blind = blind or wrap == "env" and flag not in ("-0", "--null", "-v", "--debug")
+                        if (wrap == "env" and (flag in ("-C", "--chdir") or flag.startswith("--chdir=")
+                                               or (flag.startswith("-C") and len(flag) > 2))) or (
+                                wrap == "sudo" and (flag in ("-D", "--chdir") or flag.startswith("--chdir="))):
+                            here = None  # `env -C dir` runs the command elsewhere: unread
                         if flag in wrappers[wrap] and out:
                             out.pop(0)
                     if wrap == "timeout" and out:
                         out.pop(0)
                 else:
                     break
-            if not out:
+            if not out:  # a shell assignment: a later sub-make gets it where it is exported
+                st["v"].update(pre)
                 return cur
+            if out[0] == "for" and len(out) > 1:  # `for s in a b`: s is each word, read where they are
+                st["loop"][out[1]] = out[3:] if out[2:3] == ["in"] and not any(bad(x) for x in out[3:]) else None
+                return cur
+            if out[0] in ("export", "declare", "typeset", "readonly", "local", "unset"):
+                x = out[0] == "export" or any(re.fullmatch(r"-[A-Za-z]*x[A-Za-z]*", a) for a in out[1:])
+                for a in out[1:]:
+                    n, eq, v = a.partition("=")
+                    if a.startswith("-"):
+                        st["blind"] = st["blind"] or (out[0] == "export" and "n" in a)
+                    elif out[0] == "unset":
+                        st["v"][n] = None
+                    else:
+                        st["v"].update([(n, v)] if eq else [])
+                        st["x"].update([n] if x else [])
+                return cur
+            # `set -a`, or a file sourced into the shell, sets what a later command's environment holds
+            if out[0] in (".", "source") and len(out) > 1 or out[0] == "set" and any(re.fullmatch(r"-[A-Za-z]*a[A-Za-z]*", a) or a == "allexport" for a in out[1:]):
+                st["blind"] = True
+                return cur
+            bk = dict(pre).get("DOCKER_BUILDKIT", st["v"].get("DOCKER_BUILDKIT", ""))
+            legacy = (bk not in (None, "") and (bad(bk) or bk not in ("1", "t", "T", "TRUE", "true", "True"))) or (
+                "DOCKER_BUILDKIT" not in dict(pre) and "DOCKER_BUILDKIT" not in st["v"] and (st["blind"] or legacy_env[0] or "DOCKER_BUILDKIT" in curtext[0]))
             if out[0] == "cd":
                 if out[1:] == [snap] and cur not in (None, incopy) and not os.path.lexists(os.path.join(wr, cur, snap)):
-                    return incopy
+                    if emit[0] & {"image", "artifact", "artifact-v1"}:
+                        return incopy
+                    unread("")  # a copy only an emitted block's recipe is credited with
+                    return None
                 if cur == incopy and len(out) == 2 and not out[1].startswith("/"):
                     return incopy
                 if len(out) == 2 and not bad(out[1]) and cur is not None:
                     return rel_of(out[1], cur)
                 return None
+            if out[0] == "pushd":  # a cd that popd undoes; after popd the directory is unknown
+                if len(out) == 2 and not bad(out[1]) and cur not in (None, incopy):
+                    return rel_of(out[1], cur)
+                return None
+            if out[0] == "popd":
+                return None
+            # a command string handed to a shell (`sh -c '...'`) or to eval is read as a command
+            if posixpath.basename(out[0]) in shells:
+                flag = next((i for i, x in enumerate(out[1:], 1) if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", x)), None)
+                if flag is not None and flag + 1 < len(out):
+                    line(out[flag + 1], here)
+                    return cur
+            if out[0] == "eval" and len(out) > 1:
+                said = " ".join(out[1:])
+                line(said, here)
+                # a cd that eval runs moves this shell: where it lands is not read
+                return None if re.search(r"(?:^|[\s;&|(])(?:cd|pushd|popd)\b", said) else cur
+            # a sub-make of another makefile or directory is asked for its own builds below
+            if posixpath.basename(out[0]) in ("make", "gmake"):
+                submake(out[1:], here, pre, st, blind or st["blind"])
+                return cur
+            # `find ... -execdir docker build ...` builds in each found file's directory: unread
+            if posixpath.basename(out[0]) == "find" and "-execdir" in out and "build" in words:
+                unread("")
+                return cur
             # a command handed to a wrapper this does not know (a shell function: `bg docker build …`)
-            # is read from its docker word on
+            # is read from its docker word on; a build it does not read (`compose build`, `buildx bake`,
+            # whose contexts its own file names) is unread
             at = next((i for i, x in enumerate(out) if posixpath.basename(x) in ("docker", "podman")), None)
-            read = at is not None and build(out[at:], cur)
-            if not read and "build" in words and any(posixpath.basename(x) in ("docker", "podman") for x in words):
-                found.add(("U", ""))
+            read = build(out[at:], here, legacy) if at is not None else False
+            if read is False and ("build" in words or "bake" in words) and any(posixpath.basename(x) in ("docker", "podman") for x in words):
+                unread("")
             return cur
+        # a function runs its body where it is called, which this reading does not follow: a line
+        # that defines one whose own body names a build is unread (a wrapper such as `bg() { "$@" & }`
+        # names none, and the build it is handed is read at its call)
+        for m in re.finditer(r"(?:^|[\s;&|(])(?:function\s+[A-Za-z_][\w-]*|[A-Za-z_][\w-]*\s*\(\s*\))\s*\{", text):
+            k, depth = m.end(), 1
+            while k < len(text) and depth:
+                depth += {"{": 1, "}": -1}.get(text[k], 0)
+                k += 1
+            if re.search(r"(?:^|[\s;&|({`])(?:\S*/)?(?:docker|podman)\s(?:(?![;&|]).)*?(?<=\s)(?:buildx\s+|image\s+|builder\s+)?build(?=[\s;&|)}]|$)", text[m.end():k]):
+                unread("")
+                return None
         split = []
         for t in toks:
             if set(t) <= set(";&|()") and t:
                 split += re.findall(r"&&|\|\||\|&|;;|[;&|()]", t)
             else:
                 split.append(t)
+        in_case = 0
         for t in split + [";"]:
-            if t in ("&&", "||", ";", "|", "&", "|&", ";;"):
+            if t == "case" and not seg:
+                in_case += 1
+                seg.append(t)
+            elif t == "esac" and not seg and in_case:
+                in_case -= 1
+            elif t == ")" and in_case:
+                seg = []  # a case pattern ends here: no subshell closes
+            elif t in ("&&", "||", ";", "|", "&", "|&", ";;"):
                 cur = seg_done(seg, cur)
                 seg = []
             elif t == "(":
@@ -1152,78 +1314,218 @@ elif mode == "builds":
                 cur = stack.pop() if stack else cur
             else:
                 seg.append(t)
-    def commands(out, cwd):
-        buf = ""
+        return cur  # the directory the shell is in after this line (None: unknown)
+    def commands(out, cwd, one=False):
+        # under .ONESHELL a recipe is one shell, and a dry run does not show where one recipe ends
+        # and the next begins: each line is read in every directory it may run in, the recipe's
+        # own (a new recipe) and each one the lines before it may have moved to
+        buf, curs = "", {cwd}
+        shs[0], curtext[0] = fresh(), ""
+        def read(text):
+            nonlocal curs
+            if not one:  # each line is a shell of its own: what it sets ends with it
+                shs[0], curtext[0] = fresh(), ""
+            curtext[0] += "\n" + text
+            got = {line(text, c) for c in sorted(curs, key=str)}
+            curs = got | {cwd} if one else {cwd}
         for raw in out.splitlines():
+            if not buf and raw.lstrip().startswith("#"):
+                continue  # a comment: the shell ends it at this newline, a trailing `\` included
             if raw.endswith("\\"):
                 buf += raw[:-1] + " "
                 continue
-            line(buf + raw, cwd)
+            read(buf + raw)
             buf = ""
         if buf:
-            line(buf, cwd)
+            read(buf)
+    def oneshell(db):
+        return re.search(r"(?m)^\.ONESHELL:", db.split("\n# Files\n", 1)[-1]) is not None
+    # each `make -f <file>` / `make -C <dir>` a recipe runs: (directory, makefiles, goals, recipe)
+    submakes, made_subs = [], set()
+    mflags = set("-I -j -l -o -W --include-dir --jobs --load-average --old-file --assume-old --new-file --assume-new --what-if".split())
+    # the make whose dry run is being read: its directory, makefiles, command-line variables and
+    # environment, and the environment it exports to every recipe (asked once, for a line that
+    # spells `make` itself rather than `$(MAKE)`)
+    parent, genv = [None], {}
+    skipenv = {"MAKEFLAGS", "MFLAGS", "GNUMAKEFLAGS", "MAKELEVEL", "MAKEOVERRIDES", "MAKE_TERMOUT", "MAKE_TERMERR",
+               "MAKE_RESTARTS", "GITLEAKS_SUBMAKE", "GITLEAKS_ENV", "CURDIR"}
+    def global_env(p):
+        key = (p["cwd"], p["args"], tuple(sorted(p["env"].items())), tuple(p["cvars"].values()))
+        if key not in genv:
+            genv[key] = None
+            try:
+                q = run(["-n", "--no-print-directory", *p["hold"], *p["args"], "--eval=__gitleaks_env__: ; @: $(GITLEAKS_SUBMAKE)",
+                         "__gitleaks_env__"], p["cwd"], p["rel"], p["env"], tuple(p["cvars"].values()))
+                m = re.search(r"GITLEAKS_ENV=([0-9a-f]*)", q.stdout) if q.returncode == 0 else None
+                if m:
+                    genv[key] = dict(x.split("=", 1) for x in bytes.fromhex(m.group(1)).decode("utf-8", "surrogateescape").split("\0") if "=" in x)
+                    genv[key]["MAKEFLAGS"] = re.sub(r"--eval=__gitleaks_env__:.*?GITLEAKS_SUBMAKE\)", "", genv[key].get("MAKEFLAGS", ""))
+            except (OSError, subprocess.TimeoutExpired, ValueError):
+                pass
+        return genv[key]
+    def submake(args, here, pre=(), st=None, blind=False):
+        st = st or fresh()
+        # a make that runs no recipe (`-q`, `-p`, `-n`) builds nothing, and nor does one whose every
+        # goal an `--eval` defines with a recipe naming no docker, podman, make or $(shell)
+        if any(a in ("--question", "--print-data-base", "--just-print", "--dry-run", "--recon")
+               or (re.fullmatch(r"-[A-Za-z]+", a) and set(a[1:]) & set("pqn")) for a in args):
+            return
+        evals = [a[7:] for a in args if a.startswith("--eval=")]
+        aims, i = [], 0
+        while i < len(args):
+            a = args[i]
+            i += 2 if a in ("-f", "--file", "--makefile", "-C", "--directory", "-I") or a in mflags else 1
+            if not a.startswith("-") and "=" not in a:
+                aims.append(a)
+        if evals and aims and not re.search(r"docker|podman|\bg?make\b|\$[({]shell", " ".join(evals)) and all(
+                any(e.split(":", 1)[0].split() and g in e.split(":", 1)[0].split() for e in evals) for g in aims):
+            return
+        # the artifact-image block's (v2) artifact build in the copy: what it writes into
+        # ARTIFACT_OUT cannot be read ahead of the run, and the block scans all of it with
+        # gitleaks before it builds the image, so it is named as scanned at publish
+        if here == incopy and "artifact" in emit[0]:
+            found.add(("A", re.sub(r"[\x00-\x1f\x7f]", "?", whence[0])))
+            return
+        if blind:  # `env -i`, sudo, `set -a`, a sourced file: its environment is unknown
+            unread("")
+            return
+        # its directory and makefiles (each `-f` read from the last `-C`), goals, command-line variables
+        # (inherited ones too), reading flags, and the environment make, the shell and the line give it
+        p = parent[0]
+        base, raw, goals, cv, fl, unk, blob, i = here, [], [], dict(p["cvars"]), [], set(), None, 0
+        while i < len(args):
+            a, v = args[i], None
+            if a.startswith("GITLEAKS_ENV="):
+                blob, i = a[13:], i + 1
+                continue
+            if a in ("-f", "--file", "--makefile", "-C", "--directory", "-I", "--include-dir"):
+                v, i = (args[i + 1] if i + 1 < len(args) else ""), i + 2
+            elif a.startswith(("--file=", "--makefile=", "--directory=", "--include-dir=")):
+                a, v, i = a.split("=", 1)[0], a.split("=", 1)[1], i + 1
+            elif re.match(r"-[fCI].", a):
+                a, v, i = a[:2], a[2:].lstrip("="), i + 1
+            elif a in mflags:
+                i += 2
+                continue
+            else:
+                m = re.match(r"(?:override\s+)?([^\s=:+?!$]+)\s*(?:::?=|:::=|\+=|\?=|!=|=)", a)
+                if m:
+                    cv[m.group(1)] = a
+                    unk.update([m.group(1)] if bad(a[m.end():]) else [])
+                elif a.startswith("--eval=") or a in ("-e", "--environment-overrides", "-r", "-R", "--no-builtin-rules", "--no-builtin-variables"):
+                    fl.append(a)
+                elif re.fullmatch(r"-[A-Za-z]+", a):
+                    fl += ["-" + c for c in a[1:] if c in "erR"]
+                elif not a.startswith("-"):
+                    goals.append(a)
+                i += 1
+                continue
+            if base is None or base == incopy or bad(v) or v.startswith("~"):
+                unread("")
+                return
+            if a in ("-C", "--directory"):
+                base = spelled(rel_of(v, base))
+            elif a in ("-f", "--file", "--makefile"):
+                raw.append(v)
+            else:
+                fl += ["-I", v]
+        if base is None:
+            unread("")
+            return
+        files = tuple(spelled(rel_of(f, base)) for f in raw) or tuple(spelled(rel_of(n, base)) for n in ents if os.path.lexists(os.path.join(wr, base, n)))[:1]
+        g0 = global_env(p)
+        got = g0 if blob is None else None
+        if blob is not None:
+            try:
+                got = dict(x.split("=", 1) for x in bytes.fromhex(blob).decode("utf-8", "surrogateescape").split("\0") if "=" in x)
+            except ValueError:
+                got = None
+        if got is None or g0 is None:
+            unread("")
+            return
+        mf = got.get("MAKEFLAGS", "").split(" -- ")[0].split()
+        if any(x.startswith(("--eval", "-I", "--include-dir")) for x in mf):
+            unread("")
+            return
+        fl += ["-" + c for c in (mf[0] if mf and not mf[0].startswith("-") else "") if c in "erR"]
+        envx = {k: v for k, v in got.items() if env.get(k) != v and k not in skipenv}
+        over = bool(pre) or len(cv) > len(p["cvars"]) or any(cv[k] != p["cvars"].get(k) for k in cv) or any(
+            got.get(k) != g0.get(k) for k in set(got) | set(g0) if k not in skipenv)
+        for n, v in list(st["v"].items()) + list(pre):
+            if n in st["x"] or n in envx or (n, v) in pre:
+                over = True
+                if v is None:
+                    envx.pop(n, None)
+                else:
+                    envx[n] = v
+                    unk.update([n] if bad(v) else [])
+        # a stand-in this sub-make inherits stays one; a parent asked with values of its own is not
+        # the makefile asked on its own
+        unk |= {n for n, c in cv.items() if sentinel in c} | {k for k, v in envx.items() if sentinel in v}
+        over = over or bool(p["cvars"]) or bool(p["env"])
+        same = base == p["rel"] and files == p["files"]
+        if same and not over and (len(goals) < 2 or any(bad(g) for g in goals)):
+            return  # each goal of this makefile is asked on its own already
+        if any(bad(g) for g in goals) or not files:
+            unread("")
+            return
+        # a value that is a `for` loop's variable (`SUITE="$s"`) is asked with each word it takes
+        def words(v):
+            m = re.fullmatch(r"\$\{?([A-Za-z_]\w*)\}?", v or "")
+            return st["loop"].get(m.group(1)) if m else None
+        each = {n: words(c.split("=", 1)[1]) for n, c in cv.items() if n in unk} | {n: words(v) for n, v in envx.items() if n in unk}
+        each = {n: w for n, w in each.items() if w}
+        combos = [{}]
+        for n, ws in each.items():
+            combos = [dict(c, **{n: w}) for c in combos for w in ws]
+        if len(combos) > 64:
+            unread("")
+            return
+        for c in combos:
+            cv1 = {n: (re.match(r"[^=]*=", x).group(0) + c[n] if n in c else x) for n, x in cv.items()}
+            ev1 = {n: (c[n] if n in c else v) for n, v in envx.items()}
+            submakes.append((base, files, tuple(goals), tuple(sorted(cv1.items())), tuple(sorted(ev1.items())), tuple(fl), tuple(sorted(unk - set(c))), whence[0]))
     mine = ("gitleaks", "gitleaks-staged", "gitleaks-commit-msg")
     rule = re.compile(r"^([^\s#=:][^#=]*?):{1,2}(?!=)")
-    with open(os.path.join(d, b"names"), "rb") as h:
-        listed = {os.fsdecode(n) for n in h.read().split(b"\0") if n}
-    for dd in sorted(need, key=len):
-        r0 = dd[len(wr):].lstrip("/")
-        names = set(os.listdir(top + dd[len(wr):]))
-        ent = next((n for n in ents if n in names), None)
-        if ent is None or posixpath.join(r0, ent) not in listed:
-            continue
-        cwd = top + dd[len(wr):]
-        rel = dd[len(wr):].lstrip("/") or "."
-        hold = [y for m in sorted(mks) if not os.path.relpath(m, dd).startswith("..") for y in ("-o", os.path.relpath(m, dd))]
-        hold += [y for g in mine for y in ("-o", g)]
-        try:
-            db = run(["-qpR", "-f", ent, "__gitleaks_no_such_target__"], cwd, rel).stdout
-            listed_mk = re.search(r"(?m)^MAKEFILE_LIST :?= ?(.*)$", db)
-            mklist = shlex.split(listed_mk.group(1)) if listed_mk else []
-            if not listed_mk or not all(own_copy(os.path.join(cwd, m)) for m in mklist):
-                found.add(("U", ""))
-                continue
-            db = run(["-qpR", "-f", ent, "__gitleaks_no_such_target__"], cwd, rel).stdout
-            hold += [y for m in mklist for y in ("-o", m)]
-        except (OSError, subprocess.TimeoutExpired, ValueError):
-            found.add(("U", ""))
-            continue
-        if "\n# Files\n" not in db:
-            found.add(("U", ""))
-            continue
+    tvar = re.compile(r"[^\t#][^:]*: (?:override |export )?[^\s=:#]+ (?::{1,3}|\+|\?|!)?= ")
+    def block(blk):
+        # one rule in make's database: its head, whether it has a recipe, and the recipe as make
+        # prints it, every line after `#  recipe to execute` to the blank line ending the rule (a
+        # continuation as written, any .RECIPEPREFIX); None where a `\` runs it into that blank line
+        ls = blk.strip("\n").split("\n")
+        k = next((i for i, x in enumerate(ls) if x.startswith("#  recipe to execute")), len(ls))
+        head = next((x for x in ls[:k] if x and not x.startswith(("#", ".RECIPEPREFIX = ")) and not tvar.match(x)), "")
+        rec = ls[k + 1:]
+        return head, k < len(ls), None if rec and rec[-1].endswith("\\") else "\n".join(rec)
+    def goals_of(db, mk, extra=()):
+        # every target the makefiles define, and each name a rule, a prerequisite or a sub-make's
+        # goals give that a pattern rule matches (`image-%` runs as `image-backend`); a pattern
+        # rule whose recipe runs docker or make and that no name instances is unread
         files = db.split("\n# Files\n", 1)[1]
         files = re.split(r"\n# (?:files hash-table stats|VPATH Search Paths)", files)[0]
-        goals, prev = [], ""
+        goals, named, prev = [], set(extra), ""
         for ln in files.splitlines():
             m = rule.match(ln)
-            if m and prev != "# Not a target:":
+            if m:
+                named.update(m.group(1).split() + [w for w in ln[m.end():].split() if w != "|"])
                 g = m.group(1).strip()
-                if not g.startswith(".") and "%" not in g and g not in mine and g not in goals:
+                if prev != "# Not a target:" and not g.startswith(".") and "%" not in g and g not in mine and g not in goals:
                     goals.append(g)
             prev = ln
-        if not goals:
-            continue
-        try:
-            p = run(["-n", "-k", "-B", "--no-print-directory", *hold, "-f", ent, *goals], cwd, rel)
-            ok = p.returncode == 0
-        except (OSError, subprocess.TimeoutExpired):
-            p, ok = None, False
-        if ok:
-            commands(p.stdout, rel)
-            continue
-        def one(g, cwd=cwd, rel=rel, ent=ent, hold=hold):
-            try:
-                return run(["-n", "-B", "--no-print-directory", *hold, "-f", ent, g], cwd, rel)
-            except (OSError, subprocess.TimeoutExpired):
-                return None
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            for g, q in zip(goals, pool.map(one, goals)):
-                if q is None:
-                    found.add(("U", ""))
-                    continue
-                commands(q.stdout, rel)
-    for f in sorted(found):
-        sys.stdout.write("\t".join(f) + "\n")
+        imp = db.split("\n# Implicit Rules\n", 1)[1].split("\n# Files\n", 1)[0] if "\n# Implicit Rules\n" in db else ""
+        for blk in imp.split("\n\n"):
+            head, _has, rec = block(blk)
+            if ":" not in head:
+                continue
+            pats = [p for p in head.split(":", 1)[0].split() if "%" in p]
+            hit = [w for w in sorted(named) for p in pats if len(w) >= len(p) and w.startswith(p.split("%", 1)[0])
+                   and w.endswith(p.split("%", 1)[1]) and not w.startswith(".") and w not in mine]
+            goals += [w for w in hit if w not in goals]
+            if not hit and (rec is None or re.search(r"docker|podman|GITLEAKS_SUBMAKE|\bg?make\b", rec)):
+                was, whence[0] = whence[0], mk + ": " + head.split(":", 1)[0].strip()
+                unread("")
+                whence[0] = was
+        return goals
 endef
 unexport gitleaks_stage_py
 # Every object a push publishes, read raw: each commit on a branch, a tag or HEAD, and every annotated
@@ -1254,6 +1556,564 @@ override gitleaks_push_objects = git rev-list $$RV > "$$X"; cat "$$P/tags" > "$$
   git cat-file --batch="$$N %(objectname) %(objecttype)" < "$$X" > "$$X.r"; LC_ALL=C tr -d '\000' < "$$X.r" > "$$X.c";
 unexport gitleaks_push_dir gitleaks_push_load gitleaks_push_objects
 
+# The object reader every identity, message and push pass runs (`$$GITLEAKS_OBJECTS_AWK`) is the
+# gitleaks-objects block, pasted directly below this one (`luxarch --emit gitleaks-objects`).
+unexport gitleaks_objects
+gitleaks: override export GITLEAKS_OBJECTS_AWK = $(or $(value gitleaks_objects_awk),$(error REFUSING: the gitleaks-objects block is missing, so no commit identity or tag message could be read: run `luxarch --emit gitleaks-objects` and paste it directly below the gitleaks block))
+gitleaks: override export GIT_NO_REPLACE_OBJECTS := 1
+# A scan's shell starts with no startup file: bash sources BASH_ENV before every recipe line.
+gitleaks gitleaks-push gitleaks-staged gitleaks-commit-msg: override export BASH_ENV :=
+gitleaks gitleaks-push gitleaks-staged gitleaks-commit-msg: override export ENV :=
+override define gitleaks_nl
+
+
+endef
+gitleaks: override export GITLEAKS_STAGE_PY = $(value gitleaks_stage_py)$(gitleaks_nl)$(value gitleaks_asker_py)
+gitleaks: override export GITLEAKS_CONTEXT_PY = $(or $(value gitleaks_context_py),$(error REFUSING: the gitleaks-context block is missing, so what an image build sends could not be staged: run `luxarch --emit gitleaks-context` and paste it directly below the gitleaks-objects block))
+gitleaks: ## secret scan over FULL HISTORY, what an image build sends, + the commit-identity pass (the hooks cover commit/push)
+	+@$(gitleaks_refusals)true
+	@# A caller cannot change what this scan reads or how its failures count: make's -i and -t, in any
+	@# spelling, makefile text from --eval, -I or MAKEFILES (each could set the identity allowance), a
+	@# SHELL or .SHELLFLAGS from outside, a CURDIR on the command line, and at the top level a LUXLINT or
+	@# LUXLINT_IMAGE from outside (`GITLEAKS_IMAGE` cannot be set at all) are refused before any pass runs,
+	@# on the first line, a `+` line: make runs it under -t too, and under .ONESHELL the first line's
+	@# prefix is the recipe's. Under `make check`, a variable that reached the environment of a leg
+	@# is not told apart from the makefile's own, since a bare `export` in it looks the same, and a
+	@# MAKELEVEL from outside looks like a leg. `-o` and `-n` from outside never reach a recipe (the
+	@# emitted git hooks clear make's flags), and an untracked Makefile.local can say `.IGNORE`.
+	@# A shallow clone and a graft file each make git (and so every pass) read part of the history,
+	@# and the scanned-nothing check below agrees with them: both are refused before any pass. A
+	@# merge commit's own changes are read against its first parent (`--diff-merges=first-parent`), in
+	@# this scan and the binary and path passes: git shows a merge no diff by default, so a secret
+	@# only a merge added passed every pass. A partial clone (blobs fetched on demand, which the scan
+	@# container cannot do) is refused like a shallow one, and so is a scan whose git log failed partway
+	@# (gitleaks reports `ERR` and still exits 0). Every log reads the root commit (`--root`), without
+	@# the repository's textconv drivers or display settings, which could hide a file or the output.
+	@# The scan reads the repository's git directory, never the checkout: gitleaks runs in an empty
+	@# directory with `GIT_DIR` naming that git directory and that empty directory as the work tree, so
+	@# no `core.worktree` the repository sets (a submodule's points outside the mounts) and no
+	@# `.gitattributes` in the checkout applies. gitleaks reads a `.gitleaksignore` from the
+	@# directory it scans and from its ignore path, and both are that empty directory, so no file in the
+	@# checkout (tracked, untracked or excluded) waives a finding. A leak that reached history is
+	@# removed from it, never waived.
+	@# gitleaks counts only commits that add a text line (as it reads them: first-parent, renames, no textconv);
+	@# with none there is nothing to read and the scan passes, saying so. Binary files are the binary pass's.
+	@set -e; $(GITLEAKS_HISTORY_ENV) C=$$(mktemp); O=$$(mktemp); E=$$(mktemp -d); trap 'trap "" HUP INT TERM; rm -rf "$$C" "$$O" "$$E"' EXIT; trap 'trap "" HUP INT TERM; exit 1' HUP INT TERM; \
+	[ "$$(git rev-parse --is-shallow-repository)" = false ] || { echo "REFUSING: this clone is shallow, so the scan would read only part of the published history: run git fetch --unshallow first."; exit 1; }; \
+	if [ -n "$$(git config --get extensions.partialClone)" ] || git config --type=bool --get-regexp '^remote\..*\.promisor$$' | grep -q ' true$$'; then \
+	  echo "REFUSING: this is a partial clone, so the scan cannot read the blobs it lacks: clone the repository in full first."; exit 1; fi; \
+	gf=$$(git rev-parse --path-format=absolute --git-path info/grafts); [ ! -e "$$gf" ] || { echo "REFUSING: $$gf rewrites history's parents, so the scan would skip the commits it hides: remove it (git replace --convert-graft-file) first."; exit 1; }; \
+	G=$$(git -C '$(subst ','\'',$(CURDIR))' rev-parse --path-format=absolute --git-common-dir); \
+	A=$$(git -C '$(subst ','\'',$(CURDIR))' rev-parse --absolute-git-dir); \
+	n=$$(git -C '$(subst ','\'',$(CURDIR))' rev-list --count --all); \
+	a=$$(git -C "$$E" --git-dir="$$A" --work-tree="$$E" -c color.ui=never log --all --full-history --format=tformat:C --numstat --root \
+	  --diff-merges=first-parent --no-ext-diff --no-textconv > "$$O" && LC_ALL=C awk '$$0 == "C" { c = 0; next } !c && $$1 ~ /^[0-9]+$$/ && $$1 > 0 { c = 1; k++ } END { print k + 0 }' "$$O"); \
+	docker run --rm $(gitleaks_caps) -v '$(subst ','\'',$(CURDIR))':/repo $(LUXLINT) --emit-config gitleaks > "$$C"; \
+	rc=0; docker run --rm $(gitleaks_caps) -e GIT_NO_REPLACE_OBJECTS=1 $(foreach kv,$(GITLEAKS_GIT_CONFIG),-e $(kv)) -e GIT_DIR="$$A" -e GIT_WORK_TREE=/scan -v "$$G":"$$G":ro -v "$$C":/gl.toml:ro -v "$$E":/scan:ro -w /scan \
+	  $(GITLEAKS_IMAGE) git /scan -c /gl.toml --redact -v --ignore-gitleaks-allow --gitleaks-ignore-path /scan \
+	  --log-opts='--all --full-history --root --diff-merges=first-parent --no-textconv --no-ext-diff --no-color --pretty=medium --date=default --no-abbrev-commit' > "$$O" 2>&1 || rc=$$?; \
+	cat "$$O"; [ "$$rc" -eq 0 ] || exit "$$rc"; \
+	if LC_ALL=C grep -Eq 'stderr is not empty|ERR[^A-Za-z]*\[git\]' "$$O"; then \
+	  echo "REFUSING: git failed partway through the history scan (ERR above), so what it had not read yet was never scanned."; exit 1; \
+	fi; \
+	if [ "$$a" -gt 0 ] && ! grep -Eq '(^|[^0-9])[1-9][0-9]* commits scanned' "$$O"; then \
+	  echo "REFUSING: gitleaks scanned no commit of a history holding $$n ($$a adding a line): the history scan read nothing (above)."; exit 1; \
+	fi; \
+	[ "$$n" -eq 0 ] || [ "$$a" -gt 0 ] || echo "gitleaks: the $$n commit(s) of this history add no line: nothing to scan (a deletion or an empty commit publishes no content)"
+	@# v12: what `gitleaks git` never reads. It scans git's PATCHES, and git prints no patch for a file it
+	@# treats as binary: a NUL byte, UTF-16 (a `Localizable.strings`), or a `binary` / `-diff` attribute.
+	@# A token in any of them reached the remote with "no leaks found". So every path git ever showed as
+	@# binary is re-read as text, each added line as written (without the diff's `+`), and scanned by path
+	@# (the config's path allowlists hold). In a file holding NUL bytes, NULs are deleted (UTF-16 reads as
+	@# text), and each line that held one is added again with each run of NULs as one line break and no
+	@# empty line kept (a NUL-separated table keeps each entry's edges, at near its text's size). NULs are taken
+	@# out before sed reads a line: busybox sed cuts a line there.
+	@# Which paths are binary is read from an empty work tree, run there, as the history scan reads
+	@# them, so a `.gitattributes` in the checkout (committed or not) calls no file text here that the
+	@# scan saw no patch for.
+	@set -e; $(GITLEAKS_HISTORY_ENV) C=$$(mktemp); D=$$(mktemp -d); trap 'trap "" HUP INT TERM; rm -rf "$$C" "$$D"' EXIT; trap 'trap "" HUP INT TERM; exit 1' HUP INT TERM; \
+	docker run --rm $(gitleaks_caps) -v '$(subst ','\'',$(CURDIR))':/repo $(LUXLINT) --emit-config gitleaks > "$$C"; \
+	mkdir "$$D/t" "$$D/none"; \
+	git log --branches --tags HEAD --format= --name-only -z --root --diff-merges=first-parent > "$$D/names"; \
+	nl=$$(LC_ALL=C tr -cd '\n' < "$$D/names" | wc -c); \
+	[ "$$nl" -eq 0 ] || { echo "REFUSING: a path in history holds a newline, which this scan cannot name: rename it."; exit 1; }; \
+	A=$$(git -C '$(subst ','\'',$(CURDIR))' rev-parse --absolute-git-dir); \
+	git -C "$$D/none" --git-dir="$$A" --work-tree="$$D/none" -c color.ui=never log --branches --tags HEAD --format= --numstat -z --no-renames --root \
+	  --diff-merges=first-parent --no-ext-diff --no-textconv > "$$D/numstat"; \
+	T=$$(printf '\t'); LC_ALL=C tr '\000' '\n' < "$$D/numstat" | LC_ALL=C sed -n "s/^-$$T-$$T//p" \
+	  | LC_ALL=C sort -u > "$$D/binary"; \
+	if [ -s "$$D/binary" ]; then \
+	  while IFS= read -r f; do \
+	    mkdir -p "$$D/t/$$(dirname "$$f")"; \
+	    git -c color.ui=never -c diff.noprefix=false --literal-pathspecs log --branches --tags HEAD \
+	      --format= -p --text --no-color --src-prefix=a/ --dst-prefix=b/ --root --diff-merges=first-parent \
+	      --no-ext-diff --no-textconv -- "$$f" > "$$D/p"; \
+	    { LC_ALL=C tr -d '\000' < "$$D/p" | LC_ALL=C sed -n 's/^+//p'; [ "$$(LC_ALL=C tr -cd '\000' < "$$D/p" | wc -c)" -eq 0 ] \
+	      || LC_ALL=C tr -s '\000' '\001' < "$$D/p" | LC_ALL=C sed -n 's/^+//p' | LC_ALL=C grep -a "$$(printf '\001')" \
+	      | LC_ALL=C tr '\001' '\n' | LC_ALL=C sed '/^$$/d'; } > "$$D/t/$$f"; \
+	  done < "$$D/binary"; \
+	  $(gitleaks_no_waiver) \
+	  docker run --rm $(gitleaks_caps) -v "$$D/t":/scan:ro -w /scan -v "$$D/none":/none:ro -v "$$C":/gl.toml:ro \
+	    $(GITLEAKS_IMAGE) dir . -c /gl.toml --redact -v --ignore-gitleaks-allow \
+	    --gitleaks-ignore-path /none; \
+	fi
+	@# v13: every commit and annotated-tag MESSAGE, scanned as a file with the same config (credential
+	@# rules and the denylist). One `git log` and one `for-each-ref`, split on a header line carrying a
+	@# per-run nonce, so a message cannot forge a header and steer its own lines out of the scan.
+	@set -e; $(GITLEAKS_HISTORY_ENV) C=$$(mktemp); D=$$(mktemp -d); trap 'trap "" HUP INT TERM; rm -rf "$$C" "$$D"' EXIT; trap 'trap "" HUP INT TERM; exit 1' HUP INT TERM; \
+	docker run --rm $(gitleaks_caps) -v '$(subst ','\'',$(CURDIR))':/repo $(LUXLINT) --emit-config gitleaks > "$$C"; \
+	N=$$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n'); [ $${#N} -eq 32 ]; \
+	mkdir -p "$$D/t/commit-message" "$$D/t/tag-message" "$$D/t/mergetag-message" "$$D/none"; \
+	git log --branches --tags HEAD --format="$$N commit-message/%H%n%B" > "$$D/raw"; \
+	X="$$D/objs"; $(gitleaks_objects) LC_ALL=C awk -v n="$$N" -v mode=msg "$$GITLEAKS_OBJECTS_AWK" "$$X.c" >> "$$D/raw"; \
+	LC_ALL=C tr -d '\000' < "$$D/raw" > "$$D/msgs"; \
+	LC_ALL=C awk -v n="$$N" -v d="$$D/t" \
+	  '$$1 == n && NF == 2 { if (f != "") close(f); f = d "/" $$2; printf "" > f; next } \
+	   f != "" { print > f }' "$$D/msgs"; \
+	docker run --rm $(gitleaks_caps) -v "$$D/t":/scan:ro -w /scan -v "$$D/none":/none:ro -v "$$C":/gl.toml:ro \
+	  $(GITLEAKS_IMAGE) dir . -c /gl.toml --redact -v --ignore-gitleaks-allow \
+	  --gitleaks-ignore-path /none || { \
+	  echo "REFUSING: a commit or tag MESSAGE carries a finding (the File above names it:"; \
+	  echo "  commit-message/<sha>, tag-message/<object> or mergetag-message/<commit>-<n>). A message is"; \
+	  echo "  published with its commit"; \
+	  echo "  forever. Reword it (git rebase -i, or git filter-repo --message-callback for older"; \
+	  echo "  history), re-run, and ask the OWNER to approve the force-push. Never force-push unapproved."; \
+	  exit 1; }
+	@# v14: what a push publishes besides content and messages: every file PATH in history and every
+	@# branch and tag NAME. A path is not a patch line, so `gitleaks git` never read one, and a file or
+	@# a branch named for an internal host passed every gate into a public remote.
+	@set -e; $(GITLEAKS_HISTORY_ENV) C=$$(mktemp); D=$$(mktemp -d); trap 'trap "" HUP INT TERM; rm -rf "$$C" "$$D"' EXIT; trap 'trap "" HUP INT TERM; exit 1' HUP INT TERM; \
+	docker run --rm $(gitleaks_caps) -v '$(subst ','\'',$(CURDIR))':/repo $(LUXLINT) --emit-config gitleaks > "$$C"; \
+	mkdir -p "$$D/t" "$$D/none"; \
+	git -c core.quotePath=false -c color.ui=never log --branches --tags HEAD --format= --name-only \
+	  --root --diff-merges=first-parent > "$$D/names"; LC_ALL=C sort -u < "$$D/names" > "$$D/t/paths"; \
+	git for-each-ref --format='%(refname:short)' refs/heads refs/tags > "$$D/t/ref-names"; \
+	docker run --rm $(gitleaks_caps) -v "$$D/t":/scan:ro -w /scan -v "$$D/none":/none:ro -v "$$C":/gl.toml:ro \
+	  $(GITLEAKS_IMAGE) dir . -c /gl.toml --redact -v --ignore-gitleaks-allow \
+	  --gitleaks-ignore-path /none || { \
+	  echo "REFUSING: a file PATH or a branch/tag NAME carries a finding (File: paths or ref-names above)."; \
+	  echo "  A name is published with the history it is in. Rename it (git mv; git branch -m; for older"; \
+	  echo "  history git filter-repo --path-rename), re-run, and ask the OWNER to approve the force-push."; \
+	  exit 1; }
+	@# v23: what an image build SENDS. The passes above read history, and a file git does not hold (one
+	@# that is untracked, or gitignored and not dockerignored) still reaches the builder, where `COPY . .`
+	@# puts it in the image. History holds every tracked file as HEAD has it, so what is left to read is
+	@# each file git lists as untracked (gitignored included), changed against HEAD, marked
+	@# assume-unchanged or skip-worktree, under a clean/smudge `filter` attribute (git-crypt, LFS: HEAD
+	@# holds the cleaned bytes, the build sends the checkout's), or inside a submodule or a nested
+	@# repository. BuildKit decides
+	@# which of those each build sends, by its own ignore matcher: the paths are laid out as links and
+	@# built as the context (`FROM scratch`, `COPY . /`, exported with `--output type=local`) under the
+	@# ignore file BuildKit reads for that build, `<Dockerfile>.dockerignore` beside its Dockerfile, else
+	@# the context's `.dockerignore`. v30: only what some build would send is laid out. git names an
+	@# untracked directory once (`dir/`) and each build's ignore file is read first, so a tree every build
+	@# leaves out (agents' worktrees under `.claude/worktrees/`, dockerignored) is never listed or walked;
+	@# BuildKit still judges each path that is laid out. The builds are the ones the image block declares
+	@# (`gitleaks_declared`, gitleaks-context block), and each other Dockerfile git holds or would add (`Dockerfile`,
+	@# `Dockerfile.*`, `*.Dockerfile`, `*.dockerfile`, `Containerfile`, `*.Containerfile`; tracked, or
+	@# untracked and not gitignored) at each context a makefile recipe builds it from, as make prints
+	@# the recipe (`gitleaks_stage_py`'s `builds`): a recipe building `-f apps/b/Dockerfile.lint` from `.`
+	@# has it read at the root, under the root's ignore file. Every recipe that builds it is read, so several
+	@# contexts are each judged. One no recipe builds is read at its own directory, the context a build
+	@# of that directory gives it. One a recipe builds from a context it cannot read (a shell variable,
+	@# a `cd` to one, stdin), or a build command it cannot read at all, is read at its own directory and
+	@# at the checkout root, beside the contexts it can. Every context a recipe spells is read,
+	@# whatever Dockerfile it names (a path through a symlink is the file it reaches; one it cannot
+	@# name is read under the context's ignore file and under each `<Dockerfile>.dockerignore` here,
+	@# either of which that build may read). A Dockerfile the image block declares is read at its
+	@# declared context and at every other context a recipe builds it from (the test block's build, a
+	@# second build of it naming it with `-f`); one a recipe builds from a context it cannot read, or a build
+	@# whose Dockerfile it cannot name (`-f -`, a shell variable, a path naming no Dockerfile here),
+	@# is refused beside it, naming the recipe: what that build sends is unknown, so no read can
+	@# stand in for it, as is a goal whose dry run fails. Where make cannot be asked at all, every
+	@# build is read as one it cannot read. A build the image block (v31) runs in its copy
+	@# of the commit sends only committed bytes, which history holds: it adds no read. A context outside the checkout is
+	@# refused. With no Dockerfile and no declared build, the untracked files git would add and the
+	@# files changed against HEAD (staged included) are read instead: one commit puts them in history.
+	@# What is sent is copied out and scanned by path, NULs stripped as the binary pass does. git reads
+	@# this checkout as the work tree, whatever `core.worktree` the repository sets. A
+	@# build no makefile recipe runs (a compose `build.context: .` for a nested Dockerfile, a
+	@# `docker buildx bake` target, a script a recipe calls) is judged at its Dockerfile's directory
+	@# (a recipe running `compose build` or `buildx bake` is refused beside it, unread), a gitignored
+	@# Dockerfile is not found, and the pass needs `docker buildx`
+	@# wherever there is a Dockerfile. The host tools it runs (`cut`, `sort -u`, `dirname --`, `find
+	@# -print0`, `tr`, `sed`) are POSIX (`-print0` since POSIX.1-2024), and macOS ships each of them.
+	@set -e; $(GITLEAKS_HISTORY_ENV) unset GIT_INDEX_FILE; C=$$(mktemp); D=$$(mktemp -d); trap 'trap "" HUP INT TERM; rm -rf "$$C" "$$D"' EXIT; trap 'trap "" HUP INT TERM; exit 1' HUP INT TERM; \
+	docker run --rm $(gitleaks_caps) -v '$(subst ','\'',$(CURDIR))':/repo $(LUXLINT) --emit-config gitleaks > "$$C"; \
+	mkdir "$$D/t" "$$D/s" "$$D/none" "$$D/df"; : > "$$D/seen"; : > "$$D/sent"; T=$$(printf '\t'); \
+	W='$(subst ','\'',$(CURDIR))'; A=$$(git -C "$$W" rev-parse --absolute-git-dir); \
+	g() { git -C "$$W" --git-dir="$$A" --work-tree="$$W" -c core.quotePath=false "$$@"; }; \
+	g ls-files -co --exclude-standard -z > "$$D/names"; \
+	g ls-files -o --directory -z > "$$D/c0"; \
+	if git --git-dir="$$A" rev-parse -q --verify 'HEAD^{tree}' > /dev/null; then g diff --name-only --no-renames --no-ext-diff -z HEAD >> "$$D/c0"; else g ls-files -c -z >> "$$D/c0"; fi; \
+	g ls-files -v -z >> "$$D/c1"; g ls-files -s -z >> "$$D/c2"; g ls-files -z | g check-attr -z --stdin filter > "$$D/c3"; \
+	nl=$$(cat "$$D/names" "$$D/c0" "$$D/c1" "$$D/c2" "$$D/c3" | LC_ALL=C tr -cd '\n' | wc -c); \
+	[ "$$nl" -eq 0 ] || { echo "REFUSING: a path in the working tree holds a newline, which this scan cannot name: rename it."; exit 1; }; \
+	{ LC_ALL=C tr '\000' '\n' < "$$D/c0"; \
+	  LC_ALL=C tr '\000' '\n' < "$$D/c1" | { LC_ALL=C grep -E '^([a-z]|S) ' || true; } | LC_ALL=C cut -c 3-; \
+	  LC_ALL=C tr '\000' '\n' < "$$D/c2" | LC_ALL=C sed -n "s|^160000 [0-9a-f]* [0-9]*$$T\(.*\)|\1/|p"; \
+	  LC_ALL=C tr '\000' '\n' < "$$D/c3" | paste - - - | LC_ALL=C sed -n -e "/$${T}filter$${T}unspecified$$/d" -e "/$${T}filter$${T}unset$$/d" -e "s/$${T}filter$${T}[^$$T]*$$//p"; } | LC_ALL=C sort -u > "$$D/cand"; \
+	LC_ALL=C tr '\000' '\n' < "$$D/names" \
+	  | { LC_ALL=C grep -E '(^|/)(Dockerfile([._-][^/]+)?|dockerfile|[^/]+[._-][Dd]ockerfile|Containerfile([._-][^/]+)?|[^/]+[.]Containerfile)$$' || true; } \
+	  | { LC_ALL=C grep -v '[.]dockerignore$$' || true; } > "$$D/dockerfiles"; \
+	stage() { docker run --rm $(gitleaks_caps) --network none -u "$$(id -u):$$(id -g)" -v "$$W":/w:ro -v "$$D":/d --entrypoint python3 $(LUXLINT) -c "$$GITLEAKS_CONTEXT_PY" "$$1" /w /d; }; \
+	{ $(gitleaks_declared) :; } > "$$D/builds"; printf '%s' "$${DOCKER_BUILDKIT-}" > "$$D/bk"; \
+	if [ -s "$$D/dockerfiles" ] || [ -s "$$D/builds" ]; then \
+	  docker buildx version > /dev/null 2>&1 || { echo "REFUSING: this repository has a Dockerfile or declares a build, and docker buildx is not installed, so what an image build sends cannot be staged for the scan: install it."; exit 1; }; \
+	  printf 'FROM scratch\nCOPY . /\n' > "$$D/df/Dockerfile"; \
+	  LC_ALL=C cut -f 2 "$$D/builds" | W="$$W" LC_ALL=C awk '{ p = $$0; w = ENVIRON["W"] "/"; if (index(p, w) == 1) p = substr(p, length(w) + 1); while (gsub(/\/[.]\//, "/", p)) {} gsub(/\/\/+/, "/", p); while (substr(p, 1, 2) == "./") p = substr(p, 3); if (p != "") print p }' | LC_ALL=C sort -u > "$$D/used"; \
+	  docker run --rm $(gitleaks_caps) --network none -v "$$W":/w:ro -v "$$D":/d:ro --entrypoint python3 $(LUXLINT) -c "$$GITLEAKS_STAGE_PY" builds /w /d > "$$D/made" \
+	    || { echo "note: make could not be asked which builds the makefiles run, so every build is read as one whose context cannot be read."; printf 'U\t\nR\t\tthe makefiles (make could not be asked which builds they run)\n' > "$$D/made"; }; \
+	  LC_ALL=C awk -F "$$T" '$$1 == "A" && !s[$$2]++ { print "note: " $$2 ": what its artifact build writes is scanned by gitleaks at publish (artifact-image v2), before the image is built" }' "$$D/made"; \
+	  LC_ALL=C awk -F "$$T" '$$1 == "D" { print $$2 }' "$$D/made" >> "$$D/used"; \
+	  LC_ALL=C sort -u "$$D/dockerfiles" "$$D/used" > "$$D/every"; \
+	  LC_ALL=C awk -F "$$T" -v OFS="$$T" 'NR == FNR { e[$$0] = 1; next } { k = ($$1 == "N" && $$2 == "U") ? $$3 : (($$1 == "U" || $$1 == "R") ? $$2 : ""); if (k == "") next; for (f in e) if (f == k || substr(f, length(f) - length(k)) == "/" k) next; if ($$1 == "N") print "U", ""; else { $$2 = ""; print } }' "$$D/every" "$$D/made" > "$$D/stray"; \
+	  cat "$$D/stray" >> "$$D/made"; \
+	  LC_ALL=C awk -F "$$T" '$$1 == "B" { print $$2 FS $$3 } $$1 == "N" && $$2 != "U" { print $$2 FS }' "$$D/made" >> "$$D/builds"; \
+	  while IFS= read -r f; do \
+	    [ ! -f "$$f.dockerignore" ] || F="$$f" LC_ALL=C awk -F "$$T" '$$1 == "B" && $$3 == "" { print $$2 FS ENVIRON["F"] }' "$$D/made" >> "$$D/builds"; \
+	    F="$$f" LC_ALL=C awk -F "$$T" '$$3 == ENVIRON["F"] && ($$1 == "B" || ($$1 == "N" && $$2 != "U")) { print }' "$$D/made" > "$$D/mine"; \
+	    F="$$f" LC_ALL=C awk -F "$$T" '($$1 == "U" || $$1 == "R") && ($$2 == "" || $$2 == ENVIRON["F"] || substr(ENVIRON["F"], length(ENVIRON["F"]) - length($$2)) == "/" $$2) { print } $$1 == "N" && $$2 == "U" && $$3 == ENVIRON["F"] { print "U" }' "$$D/made" > "$$D/blind"; \
+	    if LC_ALL=C grep -qxF -- "$$f" "$$D/used"; then \
+	      LC_ALL=C grep -q '^U' "$$D/blind" || continue; \
+	      echo "REFUSING: $$f, a Dockerfile the image block declares, is also built from a context this scan cannot read, so what that build sends cannot be scanned. The recipe:"; \
+	      LC_ALL=C awk -F "$$T" '$$1 == "R" { print "  " $$3 }' "$$D/blind" | LC_ALL=C sort -u; \
+	      echo "  Spell that build's context and Dockerfile as paths of this checkout (no shell variable, cd or stdin), or let the image block build it."; \
+	      echo "  A recipe an emitted block writes is read once that block is current (the test block from v21, the image block's commit copy from v31): re-emit it."; \
+	      exit 1; \
+	    fi; \
+	    LC_ALL=C grep -q . "$$D/mine" || printf '%s\t%s\n' "$$(dirname -- "$$f")" "$$f" >> "$$D/builds"; \
+	    if LC_ALL=C grep -q '^U' "$$D/blind"; then \
+	      printf '%s\t%s\n' "$$(dirname -- "$$f")" "$$f" . "$$f" >> "$$D/builds"; \
+	    fi; \
+	  done < "$$D/every"; \
+	  mkdir "$$D/ig"; : > "$$D/ctx"; k=0; \
+	  while IFS="$$T" read -r c f; do \
+	    case "$$c" in -|*://*|git@*) continue ;; esac; \
+	    c=$$(printf '%s\n' "$$c" | LC_ALL=C sed 's|^\(\./\)*||; s|/*$$||'); \
+	    case "$$c" in "$$W") c=. ;; "$$W"/*) c=$${c#"$$W"/} ;; "") c=. ;; esac; \
+	    case "$$c" in /*|..|../*|*/../*|*/..) echo "REFUSING: the build context $$c is outside this checkout, so this scan cannot read what it sends: build from inside the repository."; exit 1 ;; esac; \
+	    if [ -n "$$f" ] && [ -f "$$f.dockerignore" ]; then i="$$f.dockerignore"; elif [ -f "./$$c/.dockerignore" ]; then i="./$$c/.dockerignore"; else i=; fi; \
+	    ! LC_ALL=C grep -qxF -- "$$c$$T$$i" "$$D/seen" || continue; printf '%s\t%s\n' "$$c" "$$i" >> "$$D/seen"; \
+	    k=$$((k + 1)); if [ -n "$$i" ]; then cp -- "$$i" "$$D/ig/$$k"; else : > "$$D/ig/$$k"; fi; \
+	    printf '%s\t%s\t%s\n' "$$k" "$$c" "$$i" >> "$$D/ctx"; \
+	  done < "$$D/builds"; \
+	  stage farm; \
+	  while IFS="$$T" read -r k c i; do \
+	    cp -- "$$D/ig/$$k" "$$D/df/Dockerfile.dockerignore"; \
+	    rm -rf "$$D/x"; mkdir -p "$$D/x" "$$D/s/$$c"; \
+	    docker buildx build -q --provenance=false --sbom=false --output "type=local,dest=$$D/x" -f "$$D/df/Dockerfile" "$$D/s/$$c" > /dev/null \
+	      || { echo "REFUSING: BuildKit could not judge the context $$c (ignore file: $${i:-none}), so what it sends cannot be scanned: see its error above."; exit 1; }; \
+	    (cd "$$D/x" && find . \( -type l -o -type f \) -print0) | LC_ALL=C tr '\000' '\n' \
+	      | if [ "$$c" = . ]; then LC_ALL=C sed 's|^[.]/||'; else LC_ALL=C sed "s|^[.]/|$$(printf '%s' "$$c" | LC_ALL=C sed 's/[|&\\]/\\&/g')/|"; fi >> "$$D/sent"; \
+	  done < "$$D/ctx"; \
+	  what="a file an image build would send"; fix="remove it from the working tree, or exclude it in the ignore file that build reads (.dockerignore, or <Dockerfile>.dockerignore beside the Dockerfile)"; \
+	else \
+	  { g ls-files -o --exclude-standard -z; \
+	    if git --git-dir="$$A" rev-parse -q --verify 'HEAD^{tree}' > /dev/null; then g diff --name-only --no-renames --no-ext-diff -z HEAD; else g ls-files -c -z; fi; } \
+	    | LC_ALL=C tr '\000' '\n' > "$$D/sent"; \
+	  what="an untracked file git would add"; fix="remove it from the working tree, or gitignore it"; \
+	fi; \
+	LC_ALL=C sort -u "$$D/sent" > "$$D/n"; mv -f "$$D/n" "$$D/sent"; \
+	[ ! -s "$$D/sent" ] || stage copy; \
+	$(gitleaks_no_waiver) \
+	docker run --rm $(gitleaks_caps) -v "$$D/t":/scan:ro -w /scan -v "$$D/none":/none:ro -v "$$C":/gl.toml:ro \
+	  $(GITLEAKS_IMAGE) dir . -c /gl.toml --redact -v --ignore-gitleaks-allow \
+	  --gitleaks-ignore-path /none || { \
+	  echo "REFUSING: $$what carries a finding (the File above is its path in the repository)."; \
+	  echo "  History does not hold it, so the passes above never read it. To fix: $$fix."; \
+	  exit 1; }
+	@# The identity pass — the half gitleaks structurally cannot do. It reads every author, committer
+	@# and tagger, from git's formats and from the raw objects (nested tags and `mergetag` headers
+	@# included), and every address a header or a signature carries. An address in a name field, and an
+	@# identity line holding more than one `<` or `>`, is refused whatever the allowance says: the
+	@# allowance is anchored on the line's end, and git's formats read only the first `<...>`.
+	@# v27: one name holding an address passes, a name that is exactly its own address (`a@corp <a@corp>`,
+	@# byte for byte), and only when the allowance accepts that address: the shape a hosting platform's
+	@# commit tool writes, which discloses nothing the address does not. Any other address in a name
+	@# stays refused, including another allowed address, or the line's own in another case or with
+	@# anything around it.
+	@# v27: a branch, tag or notes NAME holding an `@` is an identity line too (`a ref named <refs/…>`),
+	@# and notes commits (`refs/notes/*`, which a push carries when the remote is set to) are read like
+	@# branches. Remote-tracking refs stay unread, as above.
+	@# v27: every control byte in an identity (a NUL in a decoded signer UID, a CR in a raw header) is
+	@# written as `?` before anything compares the list, and grep reads it as text (`-a`): one NUL made
+	@# GNU grep call the whole list a binary file, print only that, and find no identity at all.
+	@# Walks what THIS repo publishes (branches, tags, HEAD), NOT `--all`: a remote-tracking ref caches the
+	@# remote's state, which during a scrub is by definition the un-rewritten history you are about to
+	@# force-push over — `--all` refused the verified fix, and any `git fetch` re-armed it.
+	@$(if $(filter environment% command,$(origin GIT_IDENTITY_OK)),$(error REFUSING: GIT_IDENTITY_OK comes from the $(origin GIT_IDENTITY_OK), so the caller chose which authors pass the identity pass: set it in the makefile))set -e; $(GITLEAKS_HISTORY_ENV) unset GIT_INDEX_FILE; I="$$(mktemp)"; Y="$$(mktemp -d)"; trap 'trap "" HUP INT TERM; rm -rf "$$I" "$$Y"' EXIT; trap 'trap "" HUP INT TERM; exit 1' HUP INT TERM; \
+	if [ '$(subst ','\'',$(value GIT_IDENTITY_OK))' != '<214140984\+luxardolabs@users\.noreply\.github\.com>$$$$|<noreply@github\.com>$$$$' ]; then \
+	  top=$$(git rev-parse --show-toplevel) && top=$$(CDPATH= cd -P -- "$$top" && pwd -P) || exit 1; \
+	  rp() { readlink -f -- "$$1" 2>/dev/null || { [ ! -L "$$1" ] && d=$$(CDPATH= cd -P -- "$$(dirname -- "$$1")" 2>/dev/null && pwd -P) && printf '%s/%s\n' "$$d" "$$(basename -- "$$1")"; }; }; \
+	  for f in $(foreach f,$(MAKEFILE_LIST),'$(subst ','\'',$(f))'); do \
+	    r=; [ -f "$$f" ] && r=$$(rp "$$f") || r=; rel=$${r#"$$top"/}; \
+	    if [ -z "$$r" ] || [ "$$rel" = "$$r" ] || ! git -c core.fsmonitor=false -C "$$top" ls-files --error-unmatch -- "$$rel" >/dev/null 2>&1 \
+	      || [ "$$(git -C "$$top" hash-object -- "$$rel" 2>/dev/null)" != "$$(git -C "$$top" rev-parse -q --verify "HEAD:$$rel" 2>/dev/null)" ]; then \
+	      echo "REFUSING: GIT_IDENTITY_OK is not the block's own allowance, and make reads $$f, which is not a file this repository commits, unchanged from HEAD (untracked, edited, in another repository, or named with a space): the allowance is honoured only when every makefile make reads is committed here."; exit 1; \
+	    fi; \
+	  done; \
+	fi; \
+	git log --branches --tags --glob='refs/notes/*' HEAD --pretty='%an <%ae>%n%cn <%ce>' > "$$I"; \
+	git for-each-ref refs/tags --format='%(taggername) %(taggeremail)' | LC_ALL=C sed '/^ *$$/d' >> "$$I"; \
+	git for-each-ref refs/heads refs/tags refs/notes --format='%(refname)' > "$$Y/refs"; LC_ALL=C sed -n 's/^\(.*@.*\)$$/a ref named <\1>/p' "$$Y/refs" >> "$$I"; \
+	N=$$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n'); [ $${#N} -eq 32 ]; X="$$Y/objs"; $(gitleaks_objects) \
+	LC_ALL=C awk -v n="$$N" -v mode=id "$$GITLEAKS_OBJECTS_AWK" "$$X.c" > "$$Y/w0"; LC_ALL=C tr '\000-\010\013-\037\177' '?' < "$$Y/w0" > "$$Y/where"; LC_ALL=C cut -f1 "$$Y/where" >> "$$I"; \
+	LC_ALL=C tr '\000-\011\013-\037\177' '?' < "$$I" > "$$Y/ids"; cat "$$Y/ids" > "$$I"; \
+	bad=$$({ LC_ALL=C grep -avE '$(GIT_IDENTITY_OK)' "$$I" || true; LC_ALL=C awk '/^[^<]*@[^<]*</ { i = index($$0, " <"); if (i > 1 && substr($$0, length($$0)) == ">" && substr($$0, 1, i - 1) == substr($$0, i + 2, length($$0) - i - 2)) next; print }' "$$I" || true; LC_ALL=C grep -avE '^[^<>]* <[^<>]*>$$' "$$I" || true; } | LC_ALL=C sort -u); \
+	if [ -n "$$bad" ]; then \
+	  echo "REFUSING: a non-fleet identity appears in commit or tag METADATA (author/committer/tagger/signer):"; \
+	  echo "$$bad" | LC_ALL=C sed 's/^/    /'; \
+	  echo "$$bad" > "$$Y/bad"; w=$$(LC_ALL=C awk -F '\t' 'NR == FNR { b[$$0]; next } ($$1 in b) { print "    " $$2 ": " $$1 }' "$$Y/bad" "$$Y/where" | LC_ALL=C sort -u); \
+	  if [ -n "$$w" ]; then echo "  read from the raw objects:"; echo "$$w"; \
+	    echo "  A signature carries its signer's user ID when the key is named by address: name it by"; \
+	    echo "  fingerprint (git config user.signingKey <fingerprint>) or sign as the fleet identity, then rewrite."; fi; \
+	  echo "gitleaks cannot see this — it scans diffs, not commit headers, so it reported no leaks."; \
+	  echo "An address here is attached to every affected commit forever, not to one line of one file."; \
+	  echo "Scrub per FLEET-ONBOARDING-STANDARD §2: mirror backup -> git filter-repo -> re-verify with"; \
+	  echo "  git log --branches --tags --glob='refs/notes/*' HEAD --pretty='%an <%ae>%n%cn <%ce>' | sort -u"; \
+	  echo "-> ask the OWNER to approve the force-push, then do it yourself. Never force-push unapproved."; \
+	  exit 1; \
+	fi
+
+# v6: the STAGED scan the commit hook calls (`hooks/pre-commit` → `make gitleaks-staged`) is part of the
+# asset now. v5 shipped only the full-history half, so 9 of 10 adopting repos hand-wrote this target
+# and the tenth had none, leaving its pre-commit hook pointing at a missing recipe. If your Makefile
+# carries its own `gitleaks-staged`, delete it when you re-emit: this one replaces it.
+# v7: `-w /repo` is LOAD-BEARING. Without it git runs outside the repo, falls back to `git diff
+# --no-index`, rejects `--staged`, and gitleaks EXITS 0: v6 let a staged secret through while printing
+# a git error (measured on a planted GitHub token: v6 exit 0, v7 "leaks found: 1" exit 1).
+# v8: the denylist goes to a PER-RUN `mktemp` file, removed on exit. v7 wrote a fixed
+# `/tmp/gl.toml` that outlived the run: on a host where commit and push run as different users, the
+# next user's redirect was refused (`fs.protected_regular=1`, the Fedora default, blocks O_CREAT on
+# another user's file in sticky /tmp even for root), so the privacy gate failed every commit or push
+# after a user switch (2 of 2 measured). Two repos scanning at once also shared one file, so one could
+# scan with the other's carve-outs. The full-history scan now also passes `-w /repo`, like the staged one.
+# v12: the staged bytes are read on the HOST and scanned as files, by path. v11 ran `protect --staged`
+# inside the container, which read `.git/index`, not the temporary index git hands the hook in
+# `$$GIT_INDEX_FILE`: `git commit -a` and `git commit <path>` were never scanned. It also read git's
+# patches, which skip binary, NUL, UTF-16 and `-diff` files, and it honoured a `# gitleaks:allow` on
+# the secret's own line and a committed `.gitleaksignore`, so a commit's author could waive their own
+# leak. No pass reads a `.gitleaksignore`: neither new content nor history gets a waiver. A repo file
+# with that name, copied to the scan root, is renamed there before the scan and scanned like any file.
+gitleaks-staged: ## secret scan of the STAGED changes (run by hooks/pre-commit)
+	+@$(gitleaks_refusals)true
+	@set -e; C=$$(mktemp); D=$$(mktemp -d); trap 'trap "" HUP INT TERM; rm -rf "$$C" "$$D"' EXIT; trap 'trap "" HUP INT TERM; exit 1' HUP INT TERM; \
+	docker run --rm $(gitleaks_caps) -v '$(subst ','\'',$(CURDIR))':/repo $(LUXLINT) --emit-config gitleaks > "$$C"; \
+	mkdir "$$D/t" "$$D/none"; \
+	git -c core.quotePath=false diff --cached --name-only --diff-filter=ACMRT -z > "$$D/names"; \
+	nl=$$(LC_ALL=C tr -cd '\n' < "$$D/names" | wc -c); \
+	[ "$$nl" -eq 0 ] || { echo "REFUSING: a staged path holds a newline, which this scan cannot name: rename it."; exit 1; }; \
+	LC_ALL=C tr '\000' '\n' < "$$D/names" | while IFS= read -r f; do \
+	  [ -n "$$f" ] || continue; \
+	  mkdir -p "$$D/t/$$(dirname "$$f")"; \
+	  git -c core.quotePath=false -c color.ui=never --literal-pathspecs diff --cached --text --no-color --no-ext-diff --no-textconv -U0 -- "$$f" \
+	    > "$$D/p"; \
+	  { LC_ALL=C tr -d '\000' < "$$D/p" | LC_ALL=C sed -n 's/^+//p'; [ "$$(LC_ALL=C tr -cd '\000' < "$$D/p" | wc -c)" -eq 0 ] \
+	    || LC_ALL=C tr -s '\000' '\001' < "$$D/p" | LC_ALL=C sed -n 's/^+//p' | LC_ALL=C grep -a "$$(printf '\001')" \
+	      | LC_ALL=C tr '\001' '\n' | LC_ALL=C sed '/^$$/d'; } > "$$D/t/$$f"; \
+	done; \
+	$(gitleaks_no_waiver) \
+	docker run --rm $(gitleaks_caps) -v "$$D/t":/scan:ro -w /scan -v "$$D/none":/none:ro -v "$$C":/gl.toml:ro \
+	  $(GITLEAKS_IMAGE) dir . -c /gl.toml --redact -v --ignore-gitleaks-allow \
+	  --gitleaks-ignore-path /none
+
+# v13: the message being WRITTEN, run by hooks/commit-msg (pre-commit cannot see it: git writes the
+# message after that hook runs). The hook passes the file in `GITLEAKS_COMMIT_MSG`. The WHOLE file is
+# scanned, comment lines included: `--cleanup=verbatim` publishes them, and a cut at the scissors line
+# would let a verbatim message hide everything below one. No file to read is a refusal, never a pass.
+gitleaks-commit-msg: ## secret + denylist scan of the commit MESSAGE being written (run by hooks/commit-msg)
+	+@$(gitleaks_refusals)true
+	@set -e; M="$${GITLEAKS_COMMIT_MSG:-}"; \
+	if [ -z "$$M" ] || [ ! -f "$$M" ] || [ ! -r "$$M" ]; then \
+	  echo "REFUSING: no commit message to scan (GITLEAKS_COMMIT_MSG='$$M'). hooks/commit-msg" >&2; \
+	  echo "  passes the file git hands it; re-emit the hooks with luxlint --emit-hooks." >&2; \
+	  exit 1; \
+	fi; \
+	C=$$(mktemp); D=$$(mktemp -d); trap 'trap "" HUP INT TERM; rm -rf "$$C" "$$D"' EXIT; trap 'trap "" HUP INT TERM; exit 1' HUP INT TERM; \
+	docker run --rm $(gitleaks_caps) -v '$(subst ','\'',$(CURDIR))':/repo $(LUXLINT) --emit-config gitleaks > "$$C"; \
+	mkdir -p "$$D/t/commit-message" "$$D/none"; \
+	LC_ALL=C tr -d '\000' < "$$M" > "$$D/t/commit-message/COMMIT_EDITMSG"; \
+	docker run --rm $(gitleaks_caps) -v "$$D/t":/scan:ro -w /scan -v "$$D/none":/none:ro -v "$$C":/gl.toml:ro \
+	  $(GITLEAKS_IMAGE) dir . -c /gl.toml --redact -v --ignore-gitleaks-allow \
+	  --gitleaks-ignore-path /none || { \
+	  echo "REFUSING: this commit's MESSAGE carries a finding. A message is published with the" >&2; \
+	  echo "  commit forever: reword it and commit again. Never --no-verify." >&2; \
+	  exit 1; }
+
+# v28: what ONE push publishes, for the pre-push hook. `gitleaks` reads the whole history (every
+# commit, every tag, every name) and its time grows with the repository: one repository's push spent
+# ten minutes in it, twice per release (the branch and the tag). `gitleaks-push` runs the same passes,
+# content (binary files read as text), messages, paths and names, and identities, over exactly what
+# this push sends: the lines git hands the pre-push hook on stdin (`<local ref> <local sha> <remote
+# ref> <remote sha>`), each commit reachable from a pushed sha and not from a commit the remote holds,
+# and each pushed tag object (the tags it points at included). What the remote holds is read from the
+# URL this push goes to (GITLEAKS_PUSH_URL, the hook's second argument): each ref `git ls-remote` of it
+# lists whose commit is here, and each line's remote sha. Remote-tracking refs are never read: they
+# describe the fetch URL as of the last fetch, so after `git remote set-url`, with a distinct pushurl,
+# or after another clone rewrote the remote, they name commits this remote does not hold. ls-remote
+# never asks for anything: no terminal prompt (GIT_TERMINAL_PROMPT=0), ssh in BatchMode (added to
+# your GIT_SSH_COMMAND or core.sshCommand, which it keeps), and it is given 60 seconds. With no URL,
+# or one ls-remote cannot read in that time without a prompt, nothing says what the remote holds:
+# every pushed ref is scanned with its whole history, and the scan says why.
+# A tag whose commit the remote holds is its tag object alone. A deleted ref publishes nothing. A line
+# that is not git's is refused, never skipped. The working tree is not read: a push sends history.
+# `make check` keeps the full-history `gitleaks`, so a gate still reads everything.
+gitleaks-push: override export GITLEAKS_OBJECTS_AWK = $(or $(value gitleaks_objects_awk),$(error REFUSING: the gitleaks-objects block is missing, so no pushed identity or tag message could be read: run `luxarch --emit gitleaks-objects` and paste it directly below the gitleaks block))
+gitleaks-push: override export GIT_NO_REPLACE_OBJECTS := 1
+gitleaks-push: ## secret + identity scan of what THIS push publishes (run by hooks/pre-push, with the refs git hands it on stdin)
+	+@$(gitleaks_refusals)true
+	@set -e; $(GITLEAKS_HISTORY_ENV) $(gitleaks_push_dir) \
+	[ "$$(git rev-parse --is-shallow-repository)" = false ] || { echo "REFUSING: this clone is shallow, so a pushed commit's history may not be here to scan: run git fetch --unshallow first."; exit 1; }; \
+	gf=$$(git rev-parse --path-format=absolute --git-path info/grafts); [ ! -e "$$gf" ] || { echo "REFUSING: $$gf rewrites history's parents, so the scan would skip the commits it hides: remove it (git replace --convert-graft-file) first."; exit 1; }; \
+	find "$${P%/*}" -maxdepth 1 -name 'luxarch-gitleaks-push.*' -mmin +60 -exec rm -rf -- {} + 2>/dev/null || :; \
+	rm -rf -- "$$P"; mkdir -m 700 -- "$$P"; : > "$$P/tags"; : > "$$P/refs"; tips=; nots=; \
+	while IFS=' ' read -r lr ls rr rs more; do \
+	  [ -n "$$lr$$ls$$rr$$rs$$more" ] || continue; \
+	  if [ -z "$$rr" ] || [ -n "$$more" ] || ! printf '%s\n%s\n' "$$ls" "$$rs" | LC_ALL=C grep -Eqx '[0-9a-f]{40}|[0-9a-f]{64}' \
+	    || printf '%s\n%s\n' "$$ls" "$$rs" | LC_ALL=C grep -Eqvx '[0-9a-f]{40}|[0-9a-f]{64}'; then \
+	    echo "REFUSING: '$$lr $$ls $$rr $$rs$${more:+ $$more}' is not a line git hands hooks/pre-push (<local ref> <local sha> <remote ref> <remote sha>), so what this push publishes is unknown: make gitleaks-push runs from that hook."; exit 1; \
+	  fi; \
+	  printf '%s\n%s\n' "$$lr" "$$rr" >> "$$P/refs"; \
+	  case "$$rs" in *[!0]*) if git cat-file -e "$$rs^{commit}" 2>/dev/null < /dev/null; then nots="$$nots $$rs"; fi;; esac; \
+	  case "$$ls" in *[!0]*) ;; *) continue;; esac; \
+	  git cat-file -e "$$ls" < /dev/null || { echo "REFUSING: the pushed object $$ls is not in this repository, so it cannot be scanned."; exit 1; }; \
+	  tips="$$tips $$ls"; [ "$$(git cat-file -t "$$ls" < /dev/null)" != tag ] || printf 'tag %s\n' "$$ls" >> "$$P/tags"; \
+	done; \
+	U="$${GITLEAKS_PUSH_URL:-}"; rc=0; \
+	lsr() { if command -v timeout >/dev/null 2>&1; then timeout 60 "$$@"; elif command -v gtimeout >/dev/null 2>&1; then gtimeout 60 "$$@"; elif command -v perl >/dev/null 2>&1; then perl -e 'alarm shift; exec @ARGV or exit 127' 60 "$$@"; else "$$@"; fi; }; \
+	if [ -n "$$U" ]; then sshc=$${GIT_SSH_COMMAND:-$$(git config --get core.sshCommand 2>/dev/null || :)}; \
+	  ( export GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never SSH_ASKPASS_REQUIRE=never; if [ -n "$$sshc" ] || [ -z "$${GIT_SSH:-}" ]; then GIT_SSH_COMMAND="$${sshc:-ssh} -o BatchMode=yes -o ConnectTimeout=20"; export GIT_SSH_COMMAND; fi; lsr git ls-remote -- "$$U" ) > "$$P/held" 2> "$$P/held.err" < /dev/null || rc=$$?; fi; \
+	if [ -n "$$U" ] && [ "$$rc" = 0 ]; then \
+	  LC_ALL=C cut -f1 "$$P/held" | LC_ALL=C sed 's/$$/^{commit}/' | git cat-file --batch-check='%(objectname)' > "$$P/held.c"; \
+	  nots="$$nots $$(LC_ALL=C grep -Ex '[0-9a-f]{40}|[0-9a-f]{64}' "$$P/held.c" | tr '\n' ' ')"; \
+	else \
+	  case "$$rc" in 124|142) why="git ls-remote did not answer within 60s";; *) why="git ls-remote failed (exit $$rc)";; esac; [ -n "$$U" ] || why="the hook passed no GITLEAKS_PUSH_URL"; \
+	  nots=; echo "gitleaks-push: what the push URL holds could not be read ($$why), so every pushed ref is scanned with its whole history"; \
+	  [ -z "$$U" ] || LC_ALL=C sed 's/^/  /' "$$P/held.err"; fi; \
+	printf '%s\n' "$$tips" > "$$P/tips"; printf '%s\n' "$$nots" > "$$P/not"; \
+	n=0; [ -z "$$tips" ] || n=$$(git rev-list --count $$tips --not $$nots); t=$$(LC_ALL=C grep -c . "$$P/tags" || :); \
+	echo "gitleaks-push: this push publishes $$n commit(s) and $$t tag object(s); only they are scanned"
+	@set -e; $(GITLEAKS_HISTORY_ENV) $(gitleaks_push_load) C=$$(mktemp); O=$$(mktemp); E=$$(mktemp -d); trap 'trap "" HUP INT TERM; rm -rf "$$C" "$$O" "$$E"' EXIT; trap 'trap "" HUP INT TERM; exit 1' HUP INT TERM; \
+	[ "$$(git rev-parse --is-shallow-repository)" = false ] || { echo "REFUSING: this clone is shallow, so the scan would read only part of the published history: run git fetch --unshallow first."; exit 1; }; \
+	if [ -n "$$(git config --get extensions.partialClone)" ] || git config --type=bool --get-regexp '^remote\..*\.promisor$$' | grep -q ' true$$'; then \
+	  echo "REFUSING: this is a partial clone, so the scan cannot read the blobs it lacks: clone the repository in full first."; exit 1; fi; \
+	gf=$$(git rev-parse --path-format=absolute --git-path info/grafts); [ ! -e "$$gf" ] || { echo "REFUSING: $$gf rewrites history's parents, so the scan would skip the commits it hides: remove it (git replace --convert-graft-file) first."; exit 1; }; \
+	G=$$(git -C '$(subst ','\'',$(CURDIR))' rev-parse --path-format=absolute --git-common-dir); \
+	A=$$(git -C '$(subst ','\'',$(CURDIR))' rev-parse --absolute-git-dir); \
+	n=$$(git -C '$(subst ','\'',$(CURDIR))' rev-list --count $$RV); \
+	a=$$(git -C "$$E" --git-dir="$$A" --work-tree="$$E" -c color.ui=never log $$RV --full-history --format=tformat:C --numstat --root \
+	  --diff-merges=first-parent --no-ext-diff --no-textconv > "$$O" && LC_ALL=C awk '$$0 == "C" { c = 0; next } !c && $$1 ~ /^[0-9]+$$/ && $$1 > 0 { c = 1; k++ } END { print k + 0 }' "$$O"); \
+	docker run --rm $(gitleaks_caps) -v '$(subst ','\'',$(CURDIR))':/repo $(LUXLINT) --emit-config gitleaks > "$$C"; \
+	rc=0; docker run --rm $(gitleaks_caps) -e GIT_NO_REPLACE_OBJECTS=1 $(foreach kv,$(GITLEAKS_GIT_CONFIG),-e $(kv)) -e GIT_DIR="$$A" -e GIT_WORK_TREE=/scan -v "$$G":"$$G":ro -v "$$C":/gl.toml:ro -v "$$E":/scan:ro -w /scan \
+	  $(GITLEAKS_IMAGE) git /scan -c /gl.toml --redact -v --ignore-gitleaks-allow --gitleaks-ignore-path /scan \
+	  --log-opts="$$RV --full-history --root --diff-merges=first-parent --no-textconv --no-ext-diff --no-color --pretty=medium --date=default --no-abbrev-commit" > "$$O" 2>&1 || rc=$$?; \
+	cat "$$O"; [ "$$rc" -eq 0 ] || exit "$$rc"; \
+	if LC_ALL=C grep -Eq 'stderr is not empty|ERR[^A-Za-z]*\[git\]' "$$O"; then \
+	  echo "REFUSING: git failed partway through the history scan (ERR above), so what it had not read yet was never scanned."; exit 1; \
+	fi; \
+	if [ "$$a" -gt 0 ] && ! grep -Eq '(^|[^0-9])[1-9][0-9]* commits scanned' "$$O"; then \
+	  echo "REFUSING: gitleaks scanned no commit of a history holding $$n ($$a adding a line): the scan of this push read nothing (above)."; exit 1; \
+	fi; \
+	[ "$$n" -eq 0 ] || [ "$$a" -gt 0 ] || echo "gitleaks-push: the $$n pushed commit(s) add no line: nothing to scan (a deletion or an empty commit publishes no content)"
+	@set -e; $(GITLEAKS_HISTORY_ENV) $(gitleaks_push_load) C=$$(mktemp); D=$$(mktemp -d); trap 'trap "" HUP INT TERM; rm -rf "$$C" "$$D"' EXIT; trap 'trap "" HUP INT TERM; exit 1' HUP INT TERM; \
+	docker run --rm $(gitleaks_caps) -v '$(subst ','\'',$(CURDIR))':/repo $(LUXLINT) --emit-config gitleaks > "$$C"; \
+	mkdir "$$D/t" "$$D/none"; \
+	git log $$RV --format= --name-only -z --root --diff-merges=first-parent > "$$D/names"; \
+	nl=$$(LC_ALL=C tr -cd '\n' < "$$D/names" | wc -c); \
+	[ "$$nl" -eq 0 ] || { echo "REFUSING: a path in history holds a newline, which this scan cannot name: rename it."; exit 1; }; \
+	A=$$(git -C '$(subst ','\'',$(CURDIR))' rev-parse --absolute-git-dir); \
+	git -C "$$D/none" --git-dir="$$A" --work-tree="$$D/none" -c color.ui=never log $$RV --format= --numstat -z --no-renames --root \
+	  --diff-merges=first-parent --no-ext-diff --no-textconv > "$$D/numstat"; \
+	T=$$(printf '\t'); LC_ALL=C tr '\000' '\n' < "$$D/numstat" | LC_ALL=C sed -n "s/^-$$T-$$T//p" \
+	  | LC_ALL=C sort -u > "$$D/binary"; \
+	if [ -s "$$D/binary" ]; then \
+	  while IFS= read -r f; do \
+	    mkdir -p "$$D/t/$$(dirname "$$f")"; \
+	    git -c color.ui=never -c diff.noprefix=false --literal-pathspecs log $$RV \
+	      --format= -p --text --no-color --src-prefix=a/ --dst-prefix=b/ --root --diff-merges=first-parent \
+	      --no-ext-diff --no-textconv -- "$$f" > "$$D/p"; \
+	    { LC_ALL=C tr -d '\000' < "$$D/p" | LC_ALL=C sed -n 's/^+//p'; [ "$$(LC_ALL=C tr -cd '\000' < "$$D/p" | wc -c)" -eq 0 ] \
+	      || LC_ALL=C tr -s '\000' '\001' < "$$D/p" | LC_ALL=C sed -n 's/^+//p' | LC_ALL=C grep -a "$$(printf '\001')" \
+	      | LC_ALL=C tr '\001' '\n' | LC_ALL=C sed '/^$$/d'; } > "$$D/t/$$f"; \
+	  done < "$$D/binary"; \
+	  $(gitleaks_no_waiver) \
+	  docker run --rm $(gitleaks_caps) -v "$$D/t":/scan:ro -w /scan -v "$$D/none":/none:ro -v "$$C":/gl.toml:ro \
+	    $(GITLEAKS_IMAGE) dir . -c /gl.toml --redact -v --ignore-gitleaks-allow \
+	    --gitleaks-ignore-path /none; \
+	fi
+	@set -e; $(GITLEAKS_HISTORY_ENV) $(gitleaks_push_load) C=$$(mktemp); D=$$(mktemp -d); trap 'trap "" HUP INT TERM; rm -rf "$$C" "$$D"' EXIT; trap 'trap "" HUP INT TERM; exit 1' HUP INT TERM; \
+	docker run --rm $(gitleaks_caps) -v '$(subst ','\'',$(CURDIR))':/repo $(LUXLINT) --emit-config gitleaks > "$$C"; \
+	N=$$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n'); [ $${#N} -eq 32 ]; \
+	mkdir -p "$$D/t/commit-message" "$$D/t/tag-message" "$$D/t/mergetag-message" "$$D/none"; \
+	git log $$RV --format="$$N commit-message/%H%n%B" > "$$D/raw"; \
+	X="$$D/objs"; $(gitleaks_push_objects) LC_ALL=C awk -v n="$$N" -v mode=msg "$$GITLEAKS_OBJECTS_AWK" "$$X.c" >> "$$D/raw"; \
+	LC_ALL=C tr -d '\000' < "$$D/raw" > "$$D/msgs"; \
+	LC_ALL=C awk -v n="$$N" -v d="$$D/t" \
+	  '$$1 == n && NF == 2 { if (f != "") close(f); f = d "/" $$2; printf "" > f; next } \
+	   f != "" { print > f }' "$$D/msgs"; \
+	docker run --rm $(gitleaks_caps) -v "$$D/t":/scan:ro -w /scan -v "$$D/none":/none:ro -v "$$C":/gl.toml:ro \
+	  $(GITLEAKS_IMAGE) dir . -c /gl.toml --redact -v --ignore-gitleaks-allow \
+	  --gitleaks-ignore-path /none || { \
+	  echo "REFUSING: a commit or tag MESSAGE carries a finding (the File above names it:"; \
+	  echo "  commit-message/<sha>, tag-message/<object> or mergetag-message/<commit>-<n>). A message is"; \
+	  echo "  published with its commit"; \
+	  echo "  forever. Reword it (git rebase -i, or git filter-repo --message-callback for older"; \
+	  echo "  history), re-run, and ask the OWNER to approve the force-push. Never force-push unapproved."; \
+	  exit 1; }
+	@set -e; $(GITLEAKS_HISTORY_ENV) $(gitleaks_push_load) C=$$(mktemp); D=$$(mktemp -d); trap 'trap "" HUP INT TERM; rm -rf "$$C" "$$D"' EXIT; trap 'trap "" HUP INT TERM; exit 1' HUP INT TERM; \
+	docker run --rm $(gitleaks_caps) -v '$(subst ','\'',$(CURDIR))':/repo $(LUXLINT) --emit-config gitleaks > "$$C"; \
+	mkdir -p "$$D/t" "$$D/none"; \
+	git -c core.quotePath=false -c color.ui=never log $$RV --format= --name-only \
+	  --root --diff-merges=first-parent > "$$D/names"; LC_ALL=C sort -u < "$$D/names" > "$$D/t/paths"; \
+	LC_ALL=C sed -e 's|^refs/heads/||' -e 's|^refs/tags/||' "$$P/refs" > "$$D/t/ref-names"; \
+	docker run --rm $(gitleaks_caps) -v "$$D/t":/scan:ro -w /scan -v "$$D/none":/none:ro -v "$$C":/gl.toml:ro \
+	  $(GITLEAKS_IMAGE) dir . -c /gl.toml --redact -v --ignore-gitleaks-allow \
+	  --gitleaks-ignore-path /none || { \
+	  echo "REFUSING: a file PATH or a branch/tag NAME carries a finding (File: paths or ref-names above)."; \
+	  echo "  A name is published with the history it is in. Rename it (git mv; git branch -m; for older"; \
+	  echo "  history git filter-repo --path-rename), re-run, and ask the OWNER to approve the force-push."; \
+	  exit 1; }
+	@$(if $(filter environment% command,$(origin GIT_IDENTITY_OK)),$(error REFUSING: GIT_IDENTITY_OK comes from the $(origin GIT_IDENTITY_OK), so the caller chose which authors pass the identity pass: set it in the makefile))set -e; $(GITLEAKS_HISTORY_ENV) unset GIT_INDEX_FILE; $(gitleaks_push_dir) I="$$(mktemp)"; Y="$$(mktemp -d)"; trap 'trap "" HUP INT TERM; rm -rf "$$I" "$$Y" "$$P"' EXIT; trap 'trap "" HUP INT TERM; exit 1' HUP INT TERM; \
+	if [ '$(subst ','\'',$(value GIT_IDENTITY_OK))' != '<214140984\+luxardolabs@users\.noreply\.github\.com>$$$$|<noreply@github\.com>$$$$' ]; then \
+	  top=$$(git rev-parse --show-toplevel) && top=$$(CDPATH= cd -P -- "$$top" && pwd -P) || exit 1; \
+	  rp() { readlink -f -- "$$1" 2>/dev/null || { [ ! -L "$$1" ] && d=$$(CDPATH= cd -P -- "$$(dirname -- "$$1")" 2>/dev/null && pwd -P) && printf '%s/%s\n' "$$d" "$$(basename -- "$$1")"; }; }; \
+	  for f in $(foreach f,$(MAKEFILE_LIST),'$(subst ','\'',$(f))'); do \
+	    r=; [ -f "$$f" ] && r=$$(rp "$$f") || r=; rel=$${r#"$$top"/}; \
+	    if [ -z "$$r" ] || [ "$$rel" = "$$r" ] || ! git -c core.fsmonitor=false -C "$$top" ls-files --error-unmatch -- "$$rel" >/dev/null 2>&1 \
+	      || [ "$$(git -C "$$top" hash-object -- "$$rel" 2>/dev/null)" != "$$(git -C "$$top" rev-parse -q --verify "HEAD:$$rel" 2>/dev/null)" ]; then \
+	      echo "REFUSING: GIT_IDENTITY_OK is not the block's own allowance, and make reads $$f, which is not a file this repository commits, unchanged from HEAD (untracked, edited, in another repository, or named with a space): the allowance is honoured only when every makefile make reads is committed here."; exit 1; \
+	    fi; \
+	  done; \
+	fi; \
+	$(gitleaks_push_load) git log $$RV --pretty='%an <%ae>%n%cn <%ce>' > "$$I"; \
+	cp "$$P/refs" "$$Y/refs"; LC_ALL=C sed -n 's/^\(.*@.*\)$$/a ref named <\1>/p' "$$Y/refs" >> "$$I"; \
+	N=$$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n'); [ $${#N} -eq 32 ]; X="$$Y/objs"; $(gitleaks_push_objects) \
+	LC_ALL=C awk -v n="$$N" -v mode=id "$$GITLEAKS_OBJECTS_AWK" "$$X.c" > "$$Y/w0"; LC_ALL=C tr '\000-\010\013-\037\177' '?' < "$$Y/w0" > "$$Y/where"; LC_ALL=C cut -f1 "$$Y/where" >> "$$I"; \
+	LC_ALL=C tr '\000-\011\013-\037\177' '?' < "$$I" > "$$Y/ids"; cat "$$Y/ids" > "$$I"; \
+	bad=$$({ LC_ALL=C grep -avE '$(GIT_IDENTITY_OK)' "$$I" || true; LC_ALL=C awk '/^[^<]*@[^<]*</ { i = index($$0, " <"); if (i > 1 && substr($$0, length($$0)) == ">" && substr($$0, 1, i - 1) == substr($$0, i + 2, length($$0) - i - 2)) next; print }' "$$I" || true; LC_ALL=C grep -avE '^[^<>]* <[^<>]*>$$' "$$I" || true; } | LC_ALL=C sort -u); \
+	if [ -n "$$bad" ]; then \
+	  echo "REFUSING: a non-fleet identity appears in commit or tag METADATA (author/committer/tagger/signer):"; \
+	  echo "$$bad" | LC_ALL=C sed 's/^/    /'; \
+	  echo "$$bad" > "$$Y/bad"; w=$$(LC_ALL=C awk -F '\t' 'NR == FNR { b[$$0]; next } ($$1 in b) { print "    " $$2 ": " $$1 }' "$$Y/bad" "$$Y/where" | LC_ALL=C sort -u); \
+	  if [ -n "$$w" ]; then echo "  read from the raw objects:"; echo "$$w"; \
+	    echo "  A signature carries its signer's user ID when the key is named by address: name it by"; \
+	    echo "  fingerprint (git config user.signingKey <fingerprint>) or sign as the fleet identity, then rewrite."; fi; \
+	  echo "gitleaks cannot see this — it scans diffs, not commit headers, so it reported no leaks."; \
+	  echo "An address here is attached to every affected commit forever, not to one line of one file."; \
+	  echo "Scrub per FLEET-ONBOARDING-STANDARD §2: mirror backup -> git filter-repo -> re-verify with"; \
+	  echo "  git log --branches --tags --glob='refs/notes/*' HEAD --pretty='%an <%ae>%n%cn <%ce>' | sort -u"; \
+	  echo "-> ask the OWNER to approve the force-push, then do it yourself. Never force-push unapproved."; \
+	  exit 1; \
+	fi
+
+# luxarch:gitleaks-objects asset v1 - DO NOT edit this marker line; it is how repo.emitted_assets_current knows your copy is current. Re-emit with `luxarch --emit gitleaks-objects`.
+# ── The gitleaks block's object reader: every header and signature a commit or tag publishes ──
+# Emitted by `luxarch --emit gitleaks-objects`. Paste it into the Makefile directly BELOW the gitleaks
+# block: the identity, message and push passes of that block run this program, and each refuses when it
+# is missing. It is its own block because it is its own domain (git's raw object format, OpenPGP,
+# X.509 and SSH signatures), and the gitleaks block with it inline was past the 1500 lines an emitted
+# file may hold.
 # Reads the raw objects `git cat-file --batch` prints, each after a `<nonce> <sha> <type>` line, and
 # reads every header line a commit or tag carries, continuation lines included:
 #   mode=id      prints `<identity><TAB><where>` for each author, committer and tagger line (the date
@@ -1590,496 +2450,444 @@ NF == 3 && $1 == n { flush(); sha = $2; typ = $3; next }
 { buf = buf $0 "\n" }
 END { flush() }
 endef
-unexport gitleaks_objects gitleaks_objects_awk
-gitleaks: override export GITLEAKS_OBJECTS_AWK = $(value gitleaks_objects_awk)
-gitleaks: override export GIT_NO_REPLACE_OBJECTS := 1
-gitleaks: override export GITLEAKS_STAGE_PY = $(value gitleaks_stage_py)
-gitleaks: ## secret scan over FULL HISTORY, what an image build sends, + the commit-identity pass (the hooks cover commit/push)
-	+@$(gitleaks_refusals)true
-	@# A caller cannot change what this scan reads or how its failures count: make's -i and -t, in any
-	@# spelling, makefile text from --eval, -I or MAKEFILES (each could set the identity allowance), a
-	@# SHELL or .SHELLFLAGS from outside, a CURDIR on the command line, and at the top level a LUXLINT or
-	@# LUXLINT_IMAGE from outside (`GITLEAKS_IMAGE` cannot be set at all) are refused before any pass runs,
-	@# on the first line, a `+` line: make runs it under -t too, and under .ONESHELL the first line's
-	@# prefix is the recipe's. Under `make check`, a variable that reached the environment of a leg
-	@# is not told apart from the makefile's own, since a bare `export` in it looks the same, and a
-	@# MAKELEVEL from outside looks like a leg. `-o` and `-n` from outside never reach a recipe (the
-	@# emitted git hooks clear make's flags), and an untracked Makefile.local can say `.IGNORE`.
-	@# A shallow clone and a graft file each make git (and so every pass) read part of the history,
-	@# and the scanned-nothing check below agrees with them: both are refused before any pass. A
-	@# merge commit's own changes are read against its first parent (`--diff-merges=first-parent`), in
-	@# this scan and the binary and path passes: git shows a merge no diff by default, so a secret
-	@# only a merge added passed every pass. A partial clone (blobs fetched on demand, which the scan
-	@# container cannot do) is refused like a shallow one, and so is a scan whose git log failed partway
-	@# (gitleaks reports `ERR` and still exits 0). Every log reads the root commit (`--root`), without
-	@# the repository's textconv drivers or display settings, which could hide a file or the output.
-	@# The scan reads the repository's git directory, never the checkout: gitleaks runs in an empty
-	@# directory with `GIT_DIR` naming that git directory and that empty directory as the work tree, so
-	@# no `core.worktree` the repository sets (a submodule's points outside the mounts) and no
-	@# `.gitattributes` in the checkout applies. gitleaks reads a `.gitleaksignore` from the
-	@# directory it scans and from its ignore path, and both are that empty directory, so no file in the
-	@# checkout (tracked, untracked or excluded) waives a finding. A leak that reached history is
-	@# removed from it, never waived.
-	@set -e; $(GITLEAKS_HISTORY_ENV) C=$$(mktemp); O=$$(mktemp); E=$$(mktemp -d); trap 'trap "" HUP INT TERM; rm -rf "$$C" "$$O" "$$E"' EXIT; trap 'trap "" HUP INT TERM; exit 1' HUP INT TERM; \
-	[ "$$(git rev-parse --is-shallow-repository)" = false ] || { echo "REFUSING: this clone is shallow, so the scan would read only part of the published history: run git fetch --unshallow first."; exit 1; }; \
-	if [ -n "$$(git config --get extensions.partialClone)" ] || git config --type=bool --get-regexp '^remote\..*\.promisor$$' | grep -q ' true$$'; then \
-	  echo "REFUSING: this is a partial clone, so the scan cannot read the blobs it lacks: clone the repository in full first."; exit 1; fi; \
-	gf=$$(git rev-parse --path-format=absolute --git-path info/grafts); [ ! -e "$$gf" ] || { echo "REFUSING: $$gf rewrites history's parents, so the scan would skip the commits it hides: remove it (git replace --convert-graft-file) first."; exit 1; }; \
-	G=$$(git -C '$(subst ','\'',$(CURDIR))' rev-parse --path-format=absolute --git-common-dir); \
-	A=$$(git -C '$(subst ','\'',$(CURDIR))' rev-parse --absolute-git-dir); \
-	n=$$(git -C '$(subst ','\'',$(CURDIR))' rev-list --count --all); \
-	docker run --rm $(gitleaks_caps) -v '$(subst ','\'',$(CURDIR))':/repo $(LUXLINT) --emit-config gitleaks > "$$C"; \
-	rc=0; docker run --rm $(gitleaks_caps) -e GIT_NO_REPLACE_OBJECTS=1 $(foreach kv,$(GITLEAKS_GIT_CONFIG),-e $(kv)) -e GIT_DIR="$$A" -e GIT_WORK_TREE=/scan -v "$$G":"$$G":ro -v "$$C":/gl.toml:ro -v "$$E":/scan:ro -w /scan \
-	  $(GITLEAKS_IMAGE) git /scan -c /gl.toml --redact -v --ignore-gitleaks-allow --gitleaks-ignore-path /scan \
-	  --log-opts='--all --full-history --root --diff-merges=first-parent --no-textconv --no-ext-diff --no-color --pretty=medium --date=default --no-abbrev-commit' > "$$O" 2>&1 || rc=$$?; \
-	cat "$$O"; [ "$$rc" -eq 0 ] || exit "$$rc"; \
-	if LC_ALL=C grep -Eq 'stderr is not empty|ERR[^A-Za-z]*\[git\]' "$$O"; then \
-	  echo "REFUSING: git failed partway through the history scan (ERR above), so what it had not read yet was never scanned."; exit 1; \
-	fi; \
-	if [ "$$n" -gt 0 ] && ! grep -Eq '(^|[^0-9])[1-9][0-9]* commits scanned' "$$O"; then \
-	  echo "REFUSING: gitleaks scanned no commit of a history holding $$n: the history scan read nothing (above)."; exit 1; \
-	fi
-	@# v12: what `gitleaks git` never reads. It scans git's PATCHES, and git prints no patch for a file it
-	@# treats as binary: a NUL byte, UTF-16 (a `Localizable.strings`), or a `binary` / `-diff` attribute.
-	@# A token in any of them reached the remote with "no leaks found". So every path git ever showed as
-	@# binary is re-read as text, NULs stripped, and scanned by path (the config's path allowlists hold).
-	@# Which paths are binary is read from an empty work tree, run there, as the history scan reads
-	@# them, so a `.gitattributes` in the checkout (committed or not) calls no file text here that the
-	@# scan saw no patch for.
-	@set -e; $(GITLEAKS_HISTORY_ENV) C=$$(mktemp); D=$$(mktemp -d); trap 'trap "" HUP INT TERM; rm -rf "$$C" "$$D"' EXIT; trap 'trap "" HUP INT TERM; exit 1' HUP INT TERM; \
-	docker run --rm $(gitleaks_caps) -v '$(subst ','\'',$(CURDIR))':/repo $(LUXLINT) --emit-config gitleaks > "$$C"; \
-	mkdir "$$D/t" "$$D/none"; \
-	git log --branches --tags HEAD --format= --name-only -z --root --diff-merges=first-parent > "$$D/names"; \
-	nl=$$(LC_ALL=C tr -cd '\n' < "$$D/names" | wc -c); \
-	[ "$$nl" -eq 0 ] || { echo "REFUSING: a path in history holds a newline, which this scan cannot name: rename it."; exit 1; }; \
-	A=$$(git -C '$(subst ','\'',$(CURDIR))' rev-parse --absolute-git-dir); \
-	git -C "$$D/none" --git-dir="$$A" --work-tree="$$D/none" -c color.ui=never log --branches --tags HEAD --format= --numstat -z --no-renames --root \
-	  --diff-merges=first-parent --no-ext-diff --no-textconv > "$$D/numstat"; \
-	T=$$(printf '\t'); LC_ALL=C tr '\000' '\n' < "$$D/numstat" | LC_ALL=C sed -n "s/^-$$T-$$T//p" \
-	  | LC_ALL=C sort -u > "$$D/binary"; \
-	if [ -s "$$D/binary" ]; then \
-	  while IFS= read -r f; do \
-	    mkdir -p "$$D/t/$$(dirname "$$f")"; \
-	    git -c color.ui=never -c diff.noprefix=false --literal-pathspecs log --branches --tags HEAD \
-	      --format= -p --text --no-color --src-prefix=a/ --dst-prefix=b/ --root --diff-merges=first-parent \
-	      --no-ext-diff --no-textconv -- "$$f" > "$$D/p"; \
-	    LC_ALL=C grep -a '^+' "$$D/p" | LC_ALL=C tr -d '\000' > "$$D/t/$$f"; \
-	  done < "$$D/binary"; \
-	  $(gitleaks_no_waiver) \
-	  docker run --rm $(gitleaks_caps) -v "$$D/t":/scan:ro -w /scan -v "$$D/none":/none:ro -v "$$C":/gl.toml:ro \
-	    $(GITLEAKS_IMAGE) dir . -c /gl.toml --redact -v --ignore-gitleaks-allow \
-	    --gitleaks-ignore-path /none; \
-	fi
-	@# v13: every commit and annotated-tag MESSAGE, scanned as a file with the same config (credential
-	@# rules and the denylist). One `git log` and one `for-each-ref`, split on a header line carrying a
-	@# per-run nonce, so a message cannot forge a header and steer its own lines out of the scan.
-	@set -e; $(GITLEAKS_HISTORY_ENV) C=$$(mktemp); D=$$(mktemp -d); trap 'trap "" HUP INT TERM; rm -rf "$$C" "$$D"' EXIT; trap 'trap "" HUP INT TERM; exit 1' HUP INT TERM; \
-	docker run --rm $(gitleaks_caps) -v '$(subst ','\'',$(CURDIR))':/repo $(LUXLINT) --emit-config gitleaks > "$$C"; \
-	N=$$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n'); [ $${#N} -eq 32 ]; \
-	mkdir -p "$$D/t/commit-message" "$$D/t/tag-message" "$$D/t/mergetag-message" "$$D/none"; \
-	git log --branches --tags HEAD --format="$$N commit-message/%H%n%B" > "$$D/raw"; \
-	X="$$D/objs"; $(gitleaks_objects) LC_ALL=C awk -v n="$$N" -v mode=msg "$$GITLEAKS_OBJECTS_AWK" "$$X.c" >> "$$D/raw"; \
-	LC_ALL=C tr -d '\000' < "$$D/raw" > "$$D/msgs"; \
-	LC_ALL=C awk -v n="$$N" -v d="$$D/t" \
-	  '$$1 == n && NF == 2 { if (f != "") close(f); f = d "/" $$2; printf "" > f; next } \
-	   f != "" { print > f }' "$$D/msgs"; \
-	docker run --rm $(gitleaks_caps) -v "$$D/t":/scan:ro -w /scan -v "$$D/none":/none:ro -v "$$C":/gl.toml:ro \
-	  $(GITLEAKS_IMAGE) dir . -c /gl.toml --redact -v --ignore-gitleaks-allow \
-	  --gitleaks-ignore-path /none || { \
-	  echo "REFUSING: a commit or tag MESSAGE carries a finding (the File above names it:"; \
-	  echo "  commit-message/<sha>, tag-message/<object> or mergetag-message/<commit>-<n>). A message is"; \
-	  echo "  published with its commit"; \
-	  echo "  forever. Reword it (git rebase -i, or git filter-repo --message-callback for older"; \
-	  echo "  history), re-run, and ask the OWNER to approve the force-push. Never force-push unapproved."; \
-	  exit 1; }
-	@# v14: what a push publishes besides content and messages: every file PATH in history and every
-	@# branch and tag NAME. A path is not a patch line, so `gitleaks git` never read one, and a file or
-	@# a branch named for an internal host passed every gate into a public remote.
-	@set -e; $(GITLEAKS_HISTORY_ENV) C=$$(mktemp); D=$$(mktemp -d); trap 'trap "" HUP INT TERM; rm -rf "$$C" "$$D"' EXIT; trap 'trap "" HUP INT TERM; exit 1' HUP INT TERM; \
-	docker run --rm $(gitleaks_caps) -v '$(subst ','\'',$(CURDIR))':/repo $(LUXLINT) --emit-config gitleaks > "$$C"; \
-	mkdir -p "$$D/t" "$$D/none"; \
-	git -c core.quotePath=false -c color.ui=never log --branches --tags HEAD --format= --name-only \
-	  --root --diff-merges=first-parent > "$$D/names"; LC_ALL=C sort -u < "$$D/names" > "$$D/t/paths"; \
-	git for-each-ref --format='%(refname:short)' refs/heads refs/tags > "$$D/t/ref-names"; \
-	docker run --rm $(gitleaks_caps) -v "$$D/t":/scan:ro -w /scan -v "$$D/none":/none:ro -v "$$C":/gl.toml:ro \
-	  $(GITLEAKS_IMAGE) dir . -c /gl.toml --redact -v --ignore-gitleaks-allow \
-	  --gitleaks-ignore-path /none || { \
-	  echo "REFUSING: a file PATH or a branch/tag NAME carries a finding (File: paths or ref-names above)."; \
-	  echo "  A name is published with the history it is in. Rename it (git mv; git branch -m; for older"; \
-	  echo "  history git filter-repo --path-rename), re-run, and ask the OWNER to approve the force-push."; \
-	  exit 1; }
-	@# v23: what an image build SENDS. The passes above read history, and a file git does not hold (one
-	@# that is untracked, or gitignored and not dockerignored) still reaches the builder, where `COPY . .`
-	@# puts it in the image. History holds every tracked file as HEAD has it, so what is left to read is
-	@# each file git lists as untracked (gitignored included), changed against HEAD, marked
-	@# assume-unchanged or skip-worktree, under a clean/smudge `filter` attribute (git-crypt, LFS: HEAD
-	@# holds the cleaned bytes, the build sends the checkout's), or inside a submodule or a nested
-	@# repository. BuildKit decides
-	@# which of those each build sends, by its own ignore matcher: the paths are laid out as links and
-	@# built as the context (`FROM scratch`, `COPY . /`, exported with `--output type=local`) under the
-	@# ignore file BuildKit reads for that build, `<Dockerfile>.dockerignore` beside its Dockerfile, else
-	@# the context's `.dockerignore`. The builds are the ones the image block declares
-	@# (`gitleaks_declared` above), and each other Dockerfile git holds or would add (`Dockerfile`,
-	@# `Dockerfile.*`, `*.Dockerfile`, `*.dockerfile`, `Containerfile`, `*.Containerfile`; tracked, or
-	@# untracked and not gitignored) at each context a makefile recipe builds it from, as make prints
-	@# the recipe (`gitleaks_stage_py`'s `builds`): a recipe building `-f apps/b/Dockerfile.lint` from `.`
-	@# has it read at the root, under the root's ignore file. Every recipe that builds it is read, so several
-	@# contexts are each judged. One no recipe builds is read at its own directory, the context a build
-	@# of that directory gives it. One a recipe builds from a context it cannot read (a shell variable,
-	@# a `cd` to one, stdin), or a build command it cannot read at all, is read at its own directory and
-	@# at the checkout root, beside the contexts it can. A build the image block (v31) runs in its copy
-	@# of the commit sends only committed bytes, which history holds: it adds no read. A context outside the checkout is
-	@# refused. With no Dockerfile and no declared build, the untracked files git would add and the
-	@# files changed against HEAD (staged included) are read instead: one commit puts them in history.
-	@# What is sent is copied out and scanned by path, NULs stripped as the binary pass does. git reads
-	@# this checkout as the work tree, whatever `core.worktree` the repository sets. A
-	@# build no makefile recipe runs (a compose `build.context: .` for a nested Dockerfile, a script a
-	@# recipe calls, a sub-make's own arguments) is judged at its Dockerfile's directory, a gitignored
-	@# Dockerfile is not found, a `$(LUXLINT)` image with no make reads every undeclared
-	@# Dockerfile at its own directory (a note says so), and the pass needs `docker buildx`
-	@# wherever there is a Dockerfile. The host tools it runs (`cut`, `sort -u`, `dirname --`, `find
-	@# -print0`, `tr`, `sed`) are POSIX (`-print0` since POSIX.1-2024), and macOS ships each of them.
-	@set -e; $(GITLEAKS_HISTORY_ENV) unset GIT_INDEX_FILE; C=$$(mktemp); D=$$(mktemp -d); trap 'trap "" HUP INT TERM; rm -rf "$$C" "$$D"' EXIT; trap 'trap "" HUP INT TERM; exit 1' HUP INT TERM; \
-	docker run --rm $(gitleaks_caps) -v '$(subst ','\'',$(CURDIR))':/repo $(LUXLINT) --emit-config gitleaks > "$$C"; \
-	mkdir "$$D/t" "$$D/s" "$$D/none" "$$D/df"; : > "$$D/seen"; : > "$$D/sent"; T=$$(printf '\t'); \
-	W='$(subst ','\'',$(CURDIR))'; A=$$(git -C "$$W" rev-parse --absolute-git-dir); \
-	g() { git -C "$$W" --git-dir="$$A" --work-tree="$$W" -c core.quotePath=false "$$@"; }; \
-	g ls-files -co --exclude-standard -z > "$$D/names"; \
-	g ls-files -o -z > "$$D/c0"; \
-	if git --git-dir="$$A" rev-parse -q --verify 'HEAD^{tree}' > /dev/null; then g diff --name-only --no-renames --no-ext-diff -z HEAD >> "$$D/c0"; else g ls-files -c -z >> "$$D/c0"; fi; \
-	g ls-files -v -z >> "$$D/c1"; g ls-files -s -z >> "$$D/c2"; g ls-files -z | g check-attr -z --stdin filter > "$$D/c3"; \
-	nl=$$(cat "$$D/names" "$$D/c0" "$$D/c1" "$$D/c2" "$$D/c3" | LC_ALL=C tr -cd '\n' | wc -c); \
-	[ "$$nl" -eq 0 ] || { echo "REFUSING: a path in the working tree holds a newline, which this scan cannot name: rename it."; exit 1; }; \
-	{ LC_ALL=C tr '\000' '\n' < "$$D/c0"; \
-	  LC_ALL=C tr '\000' '\n' < "$$D/c1" | { LC_ALL=C grep -E '^([a-z]|S) ' || true; } | LC_ALL=C cut -c 3-; \
-	  LC_ALL=C tr '\000' '\n' < "$$D/c2" | LC_ALL=C sed -n "s|^160000 [0-9a-f]* [0-9]*$$T\(.*\)|\1/|p"; \
-	  LC_ALL=C tr '\000' '\n' < "$$D/c3" | paste - - - | LC_ALL=C sed -n -e "/$${T}filter$${T}unspecified$$/d" -e "/$${T}filter$${T}unset$$/d" -e "s/$${T}filter$${T}[^$$T]*$$//p"; } | LC_ALL=C sort -u > "$$D/cand"; \
-	LC_ALL=C tr '\000' '\n' < "$$D/names" \
-	  | { LC_ALL=C grep -E '(^|/)(Dockerfile([._-][^/]+)?|dockerfile|[^/]+[._-][Dd]ockerfile|Containerfile([._-][^/]+)?|[^/]+[.]Containerfile)$$' || true; } \
-	  | { LC_ALL=C grep -v '[.]dockerignore$$' || true; } > "$$D/dockerfiles"; \
-	stage() { docker run --rm $(gitleaks_caps) --network none -u "$$(id -u):$$(id -g)" -v "$$W":/w:ro -v "$$D":/d --entrypoint python3 $(LUXLINT) -c "$$GITLEAKS_STAGE_PY" "$$1" /w /d; }; \
-	{ $(gitleaks_declared) :; } > "$$D/builds"; \
-	if [ -s "$$D/dockerfiles" ] || [ -s "$$D/builds" ]; then \
-	  docker buildx version > /dev/null 2>&1 || { echo "REFUSING: this repository has a Dockerfile or declares a build, and docker buildx is not installed, so what an image build sends cannot be staged for the scan: install it."; exit 1; }; \
-	  stage farm; printf 'FROM scratch\nCOPY . /\n' > "$$D/df/Dockerfile"; \
-	  LC_ALL=C cut -f 2 "$$D/builds" | LC_ALL=C sed 's|^\(\./\)*||' > "$$D/used"; \
-	  docker run --rm $(gitleaks_caps) --network none -v "$$W":/w:ro -v "$$D":/d:ro --entrypoint python3 $(LUXLINT) -c "$$GITLEAKS_STAGE_PY" builds /w /d > "$$D/made" \
-	    || { echo "note: make could not be asked which builds the makefiles run, so each Dockerfile the image block does not declare is read at its own directory."; : > "$$D/made"; }; \
-	  while IFS= read -r f; do \
-	    ! LC_ALL=C grep -qxF -- "$$f" "$$D/used" || continue; \
-	    F="$$f" LC_ALL=C awk -F "$$T" '$$3 == ENVIRON["F"] && $$1 == "B" { print $$2 FS $$3 } $$3 == ENVIRON["F"] && $$1 == "N" && $$2 != "U" { print $$2 FS }' "$$D/made" > "$$D/mine"; \
-	    cat "$$D/mine" >> "$$D/builds"; \
-	    LC_ALL=C grep -q . "$$D/mine" || printf '%s\t%s\n' "$$(dirname -- "$$f")" "$$f" >> "$$D/builds"; \
-	    if F="$$f" LC_ALL=C awk -F "$$T" '$$1 == "U" && ($$2 == "" || $$2 == ENVIRON["F"] || substr(ENVIRON["F"], length(ENVIRON["F"]) - length($$2)) == "/" $$2) { u = 1 } $$1 == "N" && $$2 == "U" && $$3 == ENVIRON["F"] { u = 1 } END { exit !u }' "$$D/made"; then \
-	      printf '%s\t%s\n' "$$(dirname -- "$$f")" "$$f" . "$$f" >> "$$D/builds"; \
-	    fi; \
-	  done < "$$D/dockerfiles"; \
-	  while IFS="$$T" read -r c f; do \
-	    case "$$c" in -|*://*|git@*) continue ;; esac; \
-	    c=$$(printf '%s\n' "$$c" | LC_ALL=C sed 's|^\(\./\)*||; s|/*$$||'); \
-	    case "$$c" in "$$W") c=. ;; "$$W"/*) c=$${c#"$$W"/} ;; "") c=. ;; esac; \
-	    case "$$c" in /*|..|../*|*/../*|*/..) echo "REFUSING: the build context $$c is outside this checkout, so this scan cannot read what it sends: build from inside the repository."; exit 1 ;; esac; \
-	    if [ -n "$$f" ] && [ -f "$$f.dockerignore" ]; then i="$$f.dockerignore"; elif [ -f "./$$c/.dockerignore" ]; then i="./$$c/.dockerignore"; else i=; fi; \
-	    ! LC_ALL=C grep -qxF -- "$$c$$T$$i" "$$D/seen" || continue; printf '%s\t%s\n' "$$c" "$$i" >> "$$D/seen"; \
-	    if [ -n "$$i" ]; then cp -- "$$i" "$$D/df/Dockerfile.dockerignore"; else : > "$$D/df/Dockerfile.dockerignore"; fi; \
-	    rm -rf "$$D/x"; mkdir -p "$$D/x" "$$D/s/$$c"; \
-	    docker buildx build -q --provenance=false --sbom=false --output "type=local,dest=$$D/x" -f "$$D/df/Dockerfile" "$$D/s/$$c" > /dev/null \
-	      || { echo "REFUSING: BuildKit could not judge the context $$c (ignore file: $${i:-none}), so what it sends cannot be scanned: see its error above."; exit 1; }; \
-	    (cd "$$D/x" && find . \( -type l -o -type f \) -print0) | LC_ALL=C tr '\000' '\n' \
-	      | if [ "$$c" = . ]; then LC_ALL=C sed 's|^[.]/||'; else LC_ALL=C sed "s|^[.]/|$$(printf '%s' "$$c" | LC_ALL=C sed 's/[|&\\]/\\&/g')/|"; fi >> "$$D/sent"; \
-	  done < "$$D/builds"; \
-	  what="a file an image build would send"; fix="remove it from the working tree, or exclude it in the ignore file that build reads (.dockerignore, or <Dockerfile>.dockerignore beside the Dockerfile)"; \
-	else \
-	  { g ls-files -o --exclude-standard -z; \
-	    if git --git-dir="$$A" rev-parse -q --verify 'HEAD^{tree}' > /dev/null; then g diff --name-only --no-renames --no-ext-diff -z HEAD; else g ls-files -c -z; fi; } \
-	    | LC_ALL=C tr '\000' '\n' > "$$D/sent"; \
-	  what="an untracked file git would add"; fix="remove it from the working tree, or gitignore it"; \
-	fi; \
-	LC_ALL=C sort -u "$$D/sent" > "$$D/n"; mv -f "$$D/n" "$$D/sent"; \
-	[ ! -s "$$D/sent" ] || stage copy; \
-	$(gitleaks_no_waiver) \
-	docker run --rm $(gitleaks_caps) -v "$$D/t":/scan:ro -w /scan -v "$$D/none":/none:ro -v "$$C":/gl.toml:ro \
-	  $(GITLEAKS_IMAGE) dir . -c /gl.toml --redact -v --ignore-gitleaks-allow \
-	  --gitleaks-ignore-path /none || { \
-	  echo "REFUSING: $$what carries a finding (the File above is its path in the repository)."; \
-	  echo "  History does not hold it, so the passes above never read it. To fix: $$fix."; \
-	  exit 1; }
-	@# The identity pass — the half gitleaks structurally cannot do. It reads every author, committer
-	@# and tagger, from git's formats and from the raw objects (nested tags and `mergetag` headers
-	@# included), and every address a header or a signature carries. An address in a name field, and an
-	@# identity line holding more than one `<` or `>`, is refused whatever the allowance says: the
-	@# allowance is anchored on the line's end, and git's formats read only the first `<...>`.
-	@# v27: one name holding an address passes, a name that is exactly its own address (`a@corp <a@corp>`,
-	@# byte for byte), and only when the allowance accepts that address: the shape a hosting platform's
-	@# commit tool writes, which discloses nothing the address does not. Any other address in a name
-	@# stays refused, including another allowed address, or the line's own in another case or with
-	@# anything around it.
-	@# v27: a branch, tag or notes NAME holding an `@` is an identity line too (`a ref named <refs/…>`),
-	@# and notes commits (`refs/notes/*`, which a push carries when the remote is set to) are read like
-	@# branches. Remote-tracking refs stay unread, as above.
-	@# v27: every control byte in an identity (a NUL in a decoded signer UID, a CR in a raw header) is
-	@# written as `?` before anything compares the list, and grep reads it as text (`-a`): one NUL made
-	@# GNU grep call the whole list a binary file, print only that, and find no identity at all.
-	@# Walks what THIS repo publishes (branches, tags, HEAD), NOT `--all`: a remote-tracking ref caches the
-	@# remote's state, which during a scrub is by definition the un-rewritten history you are about to
-	@# force-push over — `--all` refused the verified fix, and any `git fetch` re-armed it.
-	@$(if $(filter environment% command,$(origin GIT_IDENTITY_OK)),$(error REFUSING: GIT_IDENTITY_OK comes from the $(origin GIT_IDENTITY_OK), so the caller chose which authors pass the identity pass: set it in the makefile))set -e; $(GITLEAKS_HISTORY_ENV) unset GIT_INDEX_FILE; I="$$(mktemp)"; Y="$$(mktemp -d)"; trap 'trap "" HUP INT TERM; rm -rf "$$I" "$$Y"' EXIT; trap 'trap "" HUP INT TERM; exit 1' HUP INT TERM; \
-	if [ '$(subst ','\'',$(value GIT_IDENTITY_OK))' != '<214140984\+luxardolabs@users\.noreply\.github\.com>$$$$|<noreply@github\.com>$$$$' ]; then \
-	  top=$$(git rev-parse --show-toplevel) && top=$$(CDPATH= cd -P -- "$$top" && pwd -P) || exit 1; \
-	  rp() { readlink -f -- "$$1" 2>/dev/null || { [ ! -L "$$1" ] && d=$$(CDPATH= cd -P -- "$$(dirname -- "$$1")" 2>/dev/null && pwd -P) && printf '%s/%s\n' "$$d" "$$(basename -- "$$1")"; }; }; \
-	  for f in $(foreach f,$(MAKEFILE_LIST),'$(subst ','\'',$(f))'); do \
-	    r=; [ -f "$$f" ] && r=$$(rp "$$f") || r=; rel=$${r#"$$top"/}; \
-	    if [ -z "$$r" ] || [ "$$rel" = "$$r" ] || ! git -c core.fsmonitor=false -C "$$top" ls-files --error-unmatch -- "$$rel" >/dev/null 2>&1 \
-	      || [ "$$(git -C "$$top" hash-object -- "$$rel" 2>/dev/null)" != "$$(git -C "$$top" rev-parse -q --verify "HEAD:$$rel" 2>/dev/null)" ]; then \
-	      echo "REFUSING: GIT_IDENTITY_OK is not the block's own allowance, and make reads $$f, which is not a file this repository commits, unchanged from HEAD (untracked, edited, in another repository, or named with a space): the allowance is honoured only when every makefile make reads is committed here."; exit 1; \
-	    fi; \
-	  done; \
-	fi; \
-	git log --branches --tags --glob='refs/notes/*' HEAD --pretty='%an <%ae>%n%cn <%ce>' > "$$I"; \
-	git for-each-ref refs/tags --format='%(taggername) %(taggeremail)' | LC_ALL=C sed '/^ *$$/d' >> "$$I"; \
-	git for-each-ref refs/heads refs/tags refs/notes --format='%(refname)' > "$$Y/refs"; LC_ALL=C sed -n 's/^\(.*@.*\)$$/a ref named <\1>/p' "$$Y/refs" >> "$$I"; \
-	N=$$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n'); [ $${#N} -eq 32 ]; X="$$Y/objs"; $(gitleaks_objects) \
-	LC_ALL=C awk -v n="$$N" -v mode=id "$$GITLEAKS_OBJECTS_AWK" "$$X.c" > "$$Y/w0"; LC_ALL=C tr '\000-\010\013-\037\177' '?' < "$$Y/w0" > "$$Y/where"; LC_ALL=C cut -f1 "$$Y/where" >> "$$I"; \
-	LC_ALL=C tr '\000-\011\013-\037\177' '?' < "$$I" > "$$Y/ids"; cat "$$Y/ids" > "$$I"; \
-	bad=$$({ LC_ALL=C grep -avE '$(GIT_IDENTITY_OK)' "$$I" || true; LC_ALL=C awk '/^[^<]*@[^<]*</ { i = index($$0, " <"); if (i > 1 && substr($$0, length($$0)) == ">" && substr($$0, 1, i - 1) == substr($$0, i + 2, length($$0) - i - 2)) next; print }' "$$I" || true; LC_ALL=C grep -avE '^[^<>]* <[^<>]*>$$' "$$I" || true; } | LC_ALL=C sort -u); \
-	if [ -n "$$bad" ]; then \
-	  echo "REFUSING: a non-fleet identity appears in commit or tag METADATA (author/committer/tagger/signer):"; \
-	  echo "$$bad" | LC_ALL=C sed 's/^/    /'; \
-	  echo "$$bad" > "$$Y/bad"; w=$$(LC_ALL=C awk -F '\t' 'NR == FNR { b[$$0]; next } ($$1 in b) { print "    " $$2 ": " $$1 }' "$$Y/bad" "$$Y/where" | LC_ALL=C sort -u); \
-	  if [ -n "$$w" ]; then echo "  read from the raw objects:"; echo "$$w"; \
-	    echo "  A signature carries its signer's user ID when the key is named by address: name it by"; \
-	    echo "  fingerprint (git config user.signingKey <fingerprint>) or sign as the fleet identity, then rewrite."; fi; \
-	  echo "gitleaks cannot see this — it scans diffs, not commit headers, so it reported no leaks."; \
-	  echo "An address here is attached to every affected commit forever, not to one line of one file."; \
-	  echo "Scrub per FLEET-ONBOARDING-STANDARD §2: mirror backup -> git filter-repo -> re-verify with"; \
-	  echo "  git log --branches --tags --glob='refs/notes/*' HEAD --pretty='%an <%ae>%n%cn <%ce>' | sort -u"; \
-	  echo "-> ask the OWNER to approve the force-push, then do it yourself. Never force-push unapproved."; \
-	  exit 1; \
-	fi
+unexport gitleaks_objects_awk
 
-# v6: the STAGED scan the commit hook calls (`hooks/pre-commit` → `make gitleaks-staged`) is part of the
-# asset now. v5 shipped only the full-history half, so 9 of 10 adopting repos hand-wrote this target
-# and the tenth had none, leaving its pre-commit hook pointing at a missing recipe. If your Makefile
-# carries its own `gitleaks-staged`, delete it when you re-emit: this one replaces it.
-# v7: `-w /repo` is LOAD-BEARING. Without it git runs outside the repo, falls back to `git diff
-# --no-index`, rejects `--staged`, and gitleaks EXITS 0: v6 let a staged secret through while printing
-# a git error (measured on a planted GitHub token: v6 exit 0, v7 "leaks found: 1" exit 1).
-# v8: the denylist goes to a PER-RUN `mktemp` file, removed on exit. v7 wrote a fixed
-# `/tmp/gl.toml` that outlived the run: on a host where commit and push run as different users, the
-# next user's redirect was refused (`fs.protected_regular=1`, the Fedora default, blocks O_CREAT on
-# another user's file in sticky /tmp even for root), so the privacy gate failed every commit or push
-# after a user switch (2 of 2 measured). Two repos scanning at once also shared one file, so one could
-# scan with the other's carve-outs. The full-history scan now also passes `-w /repo`, like the staged one.
-# v12: the staged bytes are read on the HOST and scanned as files, by path. v11 ran `protect --staged`
-# inside the container, which read `.git/index`, not the temporary index git hands the hook in
-# `$$GIT_INDEX_FILE`: `git commit -a` and `git commit <path>` were never scanned. It also read git's
-# patches, which skip binary, NUL, UTF-16 and `-diff` files, and it honoured a `# gitleaks:allow` on
-# the secret's own line and a committed `.gitleaksignore`, so a commit's author could waive their own
-# leak. No pass reads a `.gitleaksignore`: neither new content nor history gets a waiver. A repo file
-# with that name, copied to the scan root, is renamed there before the scan and scanned like any file.
-gitleaks-staged: ## secret scan of the STAGED changes (run by hooks/pre-commit)
-	+@$(gitleaks_refusals)true
-	@set -e; C=$$(mktemp); D=$$(mktemp -d); trap 'trap "" HUP INT TERM; rm -rf "$$C" "$$D"' EXIT; trap 'trap "" HUP INT TERM; exit 1' HUP INT TERM; \
-	docker run --rm $(gitleaks_caps) -v '$(subst ','\'',$(CURDIR))':/repo $(LUXLINT) --emit-config gitleaks > "$$C"; \
-	mkdir "$$D/t" "$$D/none"; \
-	git -c core.quotePath=false diff --cached --name-only --diff-filter=ACMRT -z > "$$D/names"; \
-	nl=$$(LC_ALL=C tr -cd '\n' < "$$D/names" | wc -c); \
-	[ "$$nl" -eq 0 ] || { echo "REFUSING: a staged path holds a newline, which this scan cannot name: rename it."; exit 1; }; \
-	LC_ALL=C tr '\000' '\n' < "$$D/names" | while IFS= read -r f; do \
-	  [ -n "$$f" ] || continue; \
-	  mkdir -p "$$D/t/$$(dirname "$$f")"; \
-	  git -c core.quotePath=false -c color.ui=never --literal-pathspecs diff --cached --text --no-color --no-ext-diff --no-textconv -U0 -- "$$f" \
-	    > "$$D/p"; \
-	  LC_ALL=C grep -a '^+' "$$D/p" | LC_ALL=C tr -d '\000' > "$$D/t/$$f"; \
-	done; \
-	$(gitleaks_no_waiver) \
-	docker run --rm $(gitleaks_caps) -v "$$D/t":/scan:ro -w /scan -v "$$D/none":/none:ro -v "$$C":/gl.toml:ro \
-	  $(GITLEAKS_IMAGE) dir . -c /gl.toml --redact -v --ignore-gitleaks-allow \
-	  --gitleaks-ignore-path /none
-
-# v13: the message being WRITTEN, run by hooks/commit-msg (pre-commit cannot see it: git writes the
-# message after that hook runs). The hook passes the file in `GITLEAKS_COMMIT_MSG`. The WHOLE file is
-# scanned, comment lines included: `--cleanup=verbatim` publishes them, and a cut at the scissors line
-# would let a verbatim message hide everything below one. No file to read is a refusal, never a pass.
-gitleaks-commit-msg: ## secret + denylist scan of the commit MESSAGE being written (run by hooks/commit-msg)
-	+@$(gitleaks_refusals)true
-	@set -e; M="$${GITLEAKS_COMMIT_MSG:-}"; \
-	if [ -z "$$M" ] || [ ! -f "$$M" ] || [ ! -r "$$M" ]; then \
-	  echo "REFUSING: no commit message to scan (GITLEAKS_COMMIT_MSG='$$M'). hooks/commit-msg" >&2; \
-	  echo "  passes the file git hands it; re-emit the hooks with luxlint --emit-hooks." >&2; \
-	  exit 1; \
-	fi; \
-	C=$$(mktemp); D=$$(mktemp -d); trap 'trap "" HUP INT TERM; rm -rf "$$C" "$$D"' EXIT; trap 'trap "" HUP INT TERM; exit 1' HUP INT TERM; \
-	docker run --rm $(gitleaks_caps) -v '$(subst ','\'',$(CURDIR))':/repo $(LUXLINT) --emit-config gitleaks > "$$C"; \
-	mkdir -p "$$D/t/commit-message" "$$D/none"; \
-	LC_ALL=C tr -d '\000' < "$$M" > "$$D/t/commit-message/COMMIT_EDITMSG"; \
-	docker run --rm $(gitleaks_caps) -v "$$D/t":/scan:ro -w /scan -v "$$D/none":/none:ro -v "$$C":/gl.toml:ro \
-	  $(GITLEAKS_IMAGE) dir . -c /gl.toml --redact -v --ignore-gitleaks-allow \
-	  --gitleaks-ignore-path /none || { \
-	  echo "REFUSING: this commit's MESSAGE carries a finding. A message is published with the" >&2; \
-	  echo "  commit forever: reword it and commit again. Never --no-verify." >&2; \
-	  exit 1; }
-
-# v28: what ONE push publishes, for the pre-push hook. `gitleaks` reads the whole history (every
-# commit, every tag, every name) and its time grows with the repository: one repository's push spent
-# ten minutes in it, twice per release (the branch and the tag). `gitleaks-push` runs the same passes,
-# content (binary files read as text), messages, paths and names, and identities, over exactly what
-# this push sends: the lines git hands the pre-push hook on stdin (`<local ref> <local sha> <remote
-# ref> <remote sha>`), each commit reachable from a pushed sha and not from a commit the remote holds,
-# and each pushed tag object (the tags it points at included). What the remote holds is read from the
-# URL this push goes to (GITLEAKS_PUSH_URL, the hook's second argument): each ref `git ls-remote` of it
-# lists whose commit is here, and each line's remote sha. Remote-tracking refs are never read: they
-# describe the fetch URL as of the last fetch, so after `git remote set-url`, with a distinct pushurl,
-# or after another clone rewrote the remote, they name commits this remote does not hold. ls-remote
-# never asks for anything: no terminal prompt (GIT_TERMINAL_PROMPT=0), ssh in BatchMode (added to
-# your GIT_SSH_COMMAND or core.sshCommand, which it keeps), and it is given 60 seconds. With no URL,
-# or one ls-remote cannot read in that time without a prompt, nothing says what the remote holds:
-# every pushed ref is scanned with its whole history, and the scan says why.
-# A tag whose commit the remote holds is its tag object alone. A deleted ref publishes nothing. A line
-# that is not git's is refused, never skipped. The working tree is not read: a push sends history.
-# `make check` keeps the full-history `gitleaks`, so a gate still reads everything.
-gitleaks-push: override export GITLEAKS_OBJECTS_AWK = $(value gitleaks_objects_awk)
-gitleaks-push: override export GIT_NO_REPLACE_OBJECTS := 1
-gitleaks-push: ## secret + identity scan of what THIS push publishes (run by hooks/pre-push, with the refs git hands it on stdin)
-	+@$(gitleaks_refusals)true
-	@set -e; $(GITLEAKS_HISTORY_ENV) $(gitleaks_push_dir) \
-	[ "$$(git rev-parse --is-shallow-repository)" = false ] || { echo "REFUSING: this clone is shallow, so a pushed commit's history may not be here to scan: run git fetch --unshallow first."; exit 1; }; \
-	gf=$$(git rev-parse --path-format=absolute --git-path info/grafts); [ ! -e "$$gf" ] || { echo "REFUSING: $$gf rewrites history's parents, so the scan would skip the commits it hides: remove it (git replace --convert-graft-file) first."; exit 1; }; \
-	find "$${P%/*}" -maxdepth 1 -name 'luxarch-gitleaks-push.*' -mmin +60 -exec rm -rf -- {} + 2>/dev/null || :; \
-	rm -rf -- "$$P"; mkdir -m 700 -- "$$P"; : > "$$P/tags"; : > "$$P/refs"; tips=; nots=; \
-	while IFS=' ' read -r lr ls rr rs more; do \
-	  [ -n "$$lr$$ls$$rr$$rs$$more" ] || continue; \
-	  if [ -z "$$rr" ] || [ -n "$$more" ] || ! printf '%s\n%s\n' "$$ls" "$$rs" | LC_ALL=C grep -Eqx '[0-9a-f]{40}|[0-9a-f]{64}' \
-	    || printf '%s\n%s\n' "$$ls" "$$rs" | LC_ALL=C grep -Eqvx '[0-9a-f]{40}|[0-9a-f]{64}'; then \
-	    echo "REFUSING: '$$lr $$ls $$rr $$rs$${more:+ $$more}' is not a line git hands hooks/pre-push (<local ref> <local sha> <remote ref> <remote sha>), so what this push publishes is unknown: make gitleaks-push runs from that hook."; exit 1; \
-	  fi; \
-	  printf '%s\n%s\n' "$$lr" "$$rr" >> "$$P/refs"; \
-	  case "$$rs" in *[!0]*) if git cat-file -e "$$rs^{commit}" 2>/dev/null < /dev/null; then nots="$$nots $$rs"; fi;; esac; \
-	  case "$$ls" in *[!0]*) ;; *) continue;; esac; \
-	  git cat-file -e "$$ls" < /dev/null || { echo "REFUSING: the pushed object $$ls is not in this repository, so it cannot be scanned."; exit 1; }; \
-	  tips="$$tips $$ls"; [ "$$(git cat-file -t "$$ls" < /dev/null)" != tag ] || printf 'tag %s\n' "$$ls" >> "$$P/tags"; \
-	done; \
-	U="$${GITLEAKS_PUSH_URL:-}"; rc=0; \
-	lsr() { if command -v timeout >/dev/null 2>&1; then timeout 60 "$$@"; elif command -v gtimeout >/dev/null 2>&1; then gtimeout 60 "$$@"; elif command -v perl >/dev/null 2>&1; then perl -e 'alarm shift; exec @ARGV or exit 127' 60 "$$@"; else "$$@"; fi; }; \
-	if [ -n "$$U" ]; then sshc=$${GIT_SSH_COMMAND:-$$(git config --get core.sshCommand 2>/dev/null || :)}; \
-	  ( export GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never SSH_ASKPASS_REQUIRE=never; if [ -n "$$sshc" ] || [ -z "$${GIT_SSH:-}" ]; then GIT_SSH_COMMAND="$${sshc:-ssh} -o BatchMode=yes -o ConnectTimeout=20"; export GIT_SSH_COMMAND; fi; lsr git ls-remote -- "$$U" ) > "$$P/held" 2> "$$P/held.err" < /dev/null || rc=$$?; fi; \
-	if [ -n "$$U" ] && [ "$$rc" = 0 ]; then \
-	  LC_ALL=C cut -f1 "$$P/held" | LC_ALL=C sed 's/$$/^{commit}/' | git cat-file --batch-check='%(objectname)' > "$$P/held.c"; \
-	  nots="$$nots $$(LC_ALL=C grep -Ex '[0-9a-f]{40}|[0-9a-f]{64}' "$$P/held.c" | tr '\n' ' ')"; \
-	else \
-	  case "$$rc" in 124|142) why="git ls-remote did not answer within 60s";; *) why="git ls-remote failed (exit $$rc)";; esac; [ -n "$$U" ] || why="the hook passed no GITLEAKS_PUSH_URL"; \
-	  nots=; echo "gitleaks-push: what the push URL holds could not be read ($$why), so every pushed ref is scanned with its whole history"; \
-	  [ -z "$$U" ] || LC_ALL=C sed 's/^/  /' "$$P/held.err"; fi; \
-	printf '%s\n' "$$tips" > "$$P/tips"; printf '%s\n' "$$nots" > "$$P/not"; \
-	n=0; [ -z "$$tips" ] || n=$$(git rev-list --count $$tips --not $$nots); t=$$(LC_ALL=C grep -c . "$$P/tags" || :); \
-	echo "gitleaks-push: this push publishes $$n commit(s) and $$t tag object(s); only they are scanned"
-	@set -e; $(GITLEAKS_HISTORY_ENV) $(gitleaks_push_load) C=$$(mktemp); O=$$(mktemp); E=$$(mktemp -d); trap 'trap "" HUP INT TERM; rm -rf "$$C" "$$O" "$$E"' EXIT; trap 'trap "" HUP INT TERM; exit 1' HUP INT TERM; \
-	[ "$$(git rev-parse --is-shallow-repository)" = false ] || { echo "REFUSING: this clone is shallow, so the scan would read only part of the published history: run git fetch --unshallow first."; exit 1; }; \
-	if [ -n "$$(git config --get extensions.partialClone)" ] || git config --type=bool --get-regexp '^remote\..*\.promisor$$' | grep -q ' true$$'; then \
-	  echo "REFUSING: this is a partial clone, so the scan cannot read the blobs it lacks: clone the repository in full first."; exit 1; fi; \
-	gf=$$(git rev-parse --path-format=absolute --git-path info/grafts); [ ! -e "$$gf" ] || { echo "REFUSING: $$gf rewrites history's parents, so the scan would skip the commits it hides: remove it (git replace --convert-graft-file) first."; exit 1; }; \
-	G=$$(git -C '$(subst ','\'',$(CURDIR))' rev-parse --path-format=absolute --git-common-dir); \
-	A=$$(git -C '$(subst ','\'',$(CURDIR))' rev-parse --absolute-git-dir); \
-	n=$$(git -C '$(subst ','\'',$(CURDIR))' rev-list --count $$RV); \
-	docker run --rm $(gitleaks_caps) -v '$(subst ','\'',$(CURDIR))':/repo $(LUXLINT) --emit-config gitleaks > "$$C"; \
-	rc=0; docker run --rm $(gitleaks_caps) -e GIT_NO_REPLACE_OBJECTS=1 $(foreach kv,$(GITLEAKS_GIT_CONFIG),-e $(kv)) -e GIT_DIR="$$A" -e GIT_WORK_TREE=/scan -v "$$G":"$$G":ro -v "$$C":/gl.toml:ro -v "$$E":/scan:ro -w /scan \
-	  $(GITLEAKS_IMAGE) git /scan -c /gl.toml --redact -v --ignore-gitleaks-allow --gitleaks-ignore-path /scan \
-	  --log-opts="$$RV --full-history --root --diff-merges=first-parent --no-textconv --no-ext-diff --no-color --pretty=medium --date=default --no-abbrev-commit" > "$$O" 2>&1 || rc=$$?; \
-	cat "$$O"; [ "$$rc" -eq 0 ] || exit "$$rc"; \
-	if LC_ALL=C grep -Eq 'stderr is not empty|ERR[^A-Za-z]*\[git\]' "$$O"; then \
-	  echo "REFUSING: git failed partway through the history scan (ERR above), so what it had not read yet was never scanned."; exit 1; \
-	fi; \
-	if [ "$$n" -gt 0 ] && ! grep -Eq '(^|[^0-9])[1-9][0-9]* commits scanned' "$$O"; then \
-	  echo "REFUSING: gitleaks scanned no commit of a history holding $$n: the scan of this push read nothing (above)."; exit 1; \
-	fi
-	@set -e; $(GITLEAKS_HISTORY_ENV) $(gitleaks_push_load) C=$$(mktemp); D=$$(mktemp -d); trap 'trap "" HUP INT TERM; rm -rf "$$C" "$$D"' EXIT; trap 'trap "" HUP INT TERM; exit 1' HUP INT TERM; \
-	docker run --rm $(gitleaks_caps) -v '$(subst ','\'',$(CURDIR))':/repo $(LUXLINT) --emit-config gitleaks > "$$C"; \
-	mkdir "$$D/t" "$$D/none"; \
-	git log $$RV --format= --name-only -z --root --diff-merges=first-parent > "$$D/names"; \
-	nl=$$(LC_ALL=C tr -cd '\n' < "$$D/names" | wc -c); \
-	[ "$$nl" -eq 0 ] || { echo "REFUSING: a path in history holds a newline, which this scan cannot name: rename it."; exit 1; }; \
-	A=$$(git -C '$(subst ','\'',$(CURDIR))' rev-parse --absolute-git-dir); \
-	git -C "$$D/none" --git-dir="$$A" --work-tree="$$D/none" -c color.ui=never log $$RV --format= --numstat -z --no-renames --root \
-	  --diff-merges=first-parent --no-ext-diff --no-textconv > "$$D/numstat"; \
-	T=$$(printf '\t'); LC_ALL=C tr '\000' '\n' < "$$D/numstat" | LC_ALL=C sed -n "s/^-$$T-$$T//p" \
-	  | LC_ALL=C sort -u > "$$D/binary"; \
-	if [ -s "$$D/binary" ]; then \
-	  while IFS= read -r f; do \
-	    mkdir -p "$$D/t/$$(dirname "$$f")"; \
-	    git -c color.ui=never -c diff.noprefix=false --literal-pathspecs log $$RV \
-	      --format= -p --text --no-color --src-prefix=a/ --dst-prefix=b/ --root --diff-merges=first-parent \
-	      --no-ext-diff --no-textconv -- "$$f" > "$$D/p"; \
-	    LC_ALL=C grep -a '^+' "$$D/p" | LC_ALL=C tr -d '\000' > "$$D/t/$$f"; \
-	  done < "$$D/binary"; \
-	  $(gitleaks_no_waiver) \
-	  docker run --rm $(gitleaks_caps) -v "$$D/t":/scan:ro -w /scan -v "$$D/none":/none:ro -v "$$C":/gl.toml:ro \
-	    $(GITLEAKS_IMAGE) dir . -c /gl.toml --redact -v --ignore-gitleaks-allow \
-	    --gitleaks-ignore-path /none; \
-	fi
-	@set -e; $(GITLEAKS_HISTORY_ENV) $(gitleaks_push_load) C=$$(mktemp); D=$$(mktemp -d); trap 'trap "" HUP INT TERM; rm -rf "$$C" "$$D"' EXIT; trap 'trap "" HUP INT TERM; exit 1' HUP INT TERM; \
-	docker run --rm $(gitleaks_caps) -v '$(subst ','\'',$(CURDIR))':/repo $(LUXLINT) --emit-config gitleaks > "$$C"; \
-	N=$$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n'); [ $${#N} -eq 32 ]; \
-	mkdir -p "$$D/t/commit-message" "$$D/t/tag-message" "$$D/t/mergetag-message" "$$D/none"; \
-	git log $$RV --format="$$N commit-message/%H%n%B" > "$$D/raw"; \
-	X="$$D/objs"; $(gitleaks_push_objects) LC_ALL=C awk -v n="$$N" -v mode=msg "$$GITLEAKS_OBJECTS_AWK" "$$X.c" >> "$$D/raw"; \
-	LC_ALL=C tr -d '\000' < "$$D/raw" > "$$D/msgs"; \
-	LC_ALL=C awk -v n="$$N" -v d="$$D/t" \
-	  '$$1 == n && NF == 2 { if (f != "") close(f); f = d "/" $$2; printf "" > f; next } \
-	   f != "" { print > f }' "$$D/msgs"; \
-	docker run --rm $(gitleaks_caps) -v "$$D/t":/scan:ro -w /scan -v "$$D/none":/none:ro -v "$$C":/gl.toml:ro \
-	  $(GITLEAKS_IMAGE) dir . -c /gl.toml --redact -v --ignore-gitleaks-allow \
-	  --gitleaks-ignore-path /none || { \
-	  echo "REFUSING: a commit or tag MESSAGE carries a finding (the File above names it:"; \
-	  echo "  commit-message/<sha>, tag-message/<object> or mergetag-message/<commit>-<n>). A message is"; \
-	  echo "  published with its commit"; \
-	  echo "  forever. Reword it (git rebase -i, or git filter-repo --message-callback for older"; \
-	  echo "  history), re-run, and ask the OWNER to approve the force-push. Never force-push unapproved."; \
-	  exit 1; }
-	@set -e; $(GITLEAKS_HISTORY_ENV) $(gitleaks_push_load) C=$$(mktemp); D=$$(mktemp -d); trap 'trap "" HUP INT TERM; rm -rf "$$C" "$$D"' EXIT; trap 'trap "" HUP INT TERM; exit 1' HUP INT TERM; \
-	docker run --rm $(gitleaks_caps) -v '$(subst ','\'',$(CURDIR))':/repo $(LUXLINT) --emit-config gitleaks > "$$C"; \
-	mkdir -p "$$D/t" "$$D/none"; \
-	git -c core.quotePath=false -c color.ui=never log $$RV --format= --name-only \
-	  --root --diff-merges=first-parent > "$$D/names"; LC_ALL=C sort -u < "$$D/names" > "$$D/t/paths"; \
-	LC_ALL=C sed -e 's|^refs/heads/||' -e 's|^refs/tags/||' "$$P/refs" > "$$D/t/ref-names"; \
-	docker run --rm $(gitleaks_caps) -v "$$D/t":/scan:ro -w /scan -v "$$D/none":/none:ro -v "$$C":/gl.toml:ro \
-	  $(GITLEAKS_IMAGE) dir . -c /gl.toml --redact -v --ignore-gitleaks-allow \
-	  --gitleaks-ignore-path /none || { \
-	  echo "REFUSING: a file PATH or a branch/tag NAME carries a finding (File: paths or ref-names above)."; \
-	  echo "  A name is published with the history it is in. Rename it (git mv; git branch -m; for older"; \
-	  echo "  history git filter-repo --path-rename), re-run, and ask the OWNER to approve the force-push."; \
-	  exit 1; }
-	@$(if $(filter environment% command,$(origin GIT_IDENTITY_OK)),$(error REFUSING: GIT_IDENTITY_OK comes from the $(origin GIT_IDENTITY_OK), so the caller chose which authors pass the identity pass: set it in the makefile))set -e; $(GITLEAKS_HISTORY_ENV) unset GIT_INDEX_FILE; $(gitleaks_push_dir) I="$$(mktemp)"; Y="$$(mktemp -d)"; trap 'trap "" HUP INT TERM; rm -rf "$$I" "$$Y" "$$P"' EXIT; trap 'trap "" HUP INT TERM; exit 1' HUP INT TERM; \
-	if [ '$(subst ','\'',$(value GIT_IDENTITY_OK))' != '<214140984\+luxardolabs@users\.noreply\.github\.com>$$$$|<noreply@github\.com>$$$$' ]; then \
-	  top=$$(git rev-parse --show-toplevel) && top=$$(CDPATH= cd -P -- "$$top" && pwd -P) || exit 1; \
-	  rp() { readlink -f -- "$$1" 2>/dev/null || { [ ! -L "$$1" ] && d=$$(CDPATH= cd -P -- "$$(dirname -- "$$1")" 2>/dev/null && pwd -P) && printf '%s/%s\n' "$$d" "$$(basename -- "$$1")"; }; }; \
-	  for f in $(foreach f,$(MAKEFILE_LIST),'$(subst ','\'',$(f))'); do \
-	    r=; [ -f "$$f" ] && r=$$(rp "$$f") || r=; rel=$${r#"$$top"/}; \
-	    if [ -z "$$r" ] || [ "$$rel" = "$$r" ] || ! git -c core.fsmonitor=false -C "$$top" ls-files --error-unmatch -- "$$rel" >/dev/null 2>&1 \
-	      || [ "$$(git -C "$$top" hash-object -- "$$rel" 2>/dev/null)" != "$$(git -C "$$top" rev-parse -q --verify "HEAD:$$rel" 2>/dev/null)" ]; then \
-	      echo "REFUSING: GIT_IDENTITY_OK is not the block's own allowance, and make reads $$f, which is not a file this repository commits, unchanged from HEAD (untracked, edited, in another repository, or named with a space): the allowance is honoured only when every makefile make reads is committed here."; exit 1; \
-	    fi; \
-	  done; \
-	fi; \
-	$(gitleaks_push_load) git log $$RV --pretty='%an <%ae>%n%cn <%ce>' > "$$I"; \
-	cp "$$P/refs" "$$Y/refs"; LC_ALL=C sed -n 's/^\(.*@.*\)$$/a ref named <\1>/p' "$$Y/refs" >> "$$I"; \
-	N=$$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n'); [ $${#N} -eq 32 ]; X="$$Y/objs"; $(gitleaks_push_objects) \
-	LC_ALL=C awk -v n="$$N" -v mode=id "$$GITLEAKS_OBJECTS_AWK" "$$X.c" > "$$Y/w0"; LC_ALL=C tr '\000-\010\013-\037\177' '?' < "$$Y/w0" > "$$Y/where"; LC_ALL=C cut -f1 "$$Y/where" >> "$$I"; \
-	LC_ALL=C tr '\000-\011\013-\037\177' '?' < "$$I" > "$$Y/ids"; cat "$$Y/ids" > "$$I"; \
-	bad=$$({ LC_ALL=C grep -avE '$(GIT_IDENTITY_OK)' "$$I" || true; LC_ALL=C awk '/^[^<]*@[^<]*</ { i = index($$0, " <"); if (i > 1 && substr($$0, length($$0)) == ">" && substr($$0, 1, i - 1) == substr($$0, i + 2, length($$0) - i - 2)) next; print }' "$$I" || true; LC_ALL=C grep -avE '^[^<>]* <[^<>]*>$$' "$$I" || true; } | LC_ALL=C sort -u); \
-	if [ -n "$$bad" ]; then \
-	  echo "REFUSING: a non-fleet identity appears in commit or tag METADATA (author/committer/tagger/signer):"; \
-	  echo "$$bad" | LC_ALL=C sed 's/^/    /'; \
-	  echo "$$bad" > "$$Y/bad"; w=$$(LC_ALL=C awk -F '\t' 'NR == FNR { b[$$0]; next } ($$1 in b) { print "    " $$2 ": " $$1 }' "$$Y/bad" "$$Y/where" | LC_ALL=C sort -u); \
-	  if [ -n "$$w" ]; then echo "  read from the raw objects:"; echo "$$w"; \
-	    echo "  A signature carries its signer's user ID when the key is named by address: name it by"; \
-	    echo "  fingerprint (git config user.signingKey <fingerprint>) or sign as the fleet identity, then rewrite."; fi; \
-	  echo "gitleaks cannot see this — it scans diffs, not commit headers, so it reported no leaks."; \
-	  echo "An address here is attached to every affected commit forever, not to one line of one file."; \
-	  echo "Scrub per FLEET-ONBOARDING-STANDARD §2: mirror backup -> git filter-repo -> re-verify with"; \
-	  echo "  git log --branches --tags --glob='refs/notes/*' HEAD --pretty='%an <%ae>%n%cn <%ce>' | sort -u"; \
-	  echo "-> ask the OWNER to approve the force-push, then do it yourself. Never force-push unapproved."; \
-	  exit 1; \
-	fi
+# luxarch:gitleaks-context asset v3 - DO NOT edit this marker line; it is how repo.emitted_assets_current knows your copy is current. Re-emit with `luxarch --emit gitleaks-context`.
+# ── The gitleaks block's build-context stager: what each image build would send, laid out and copied ──
+# Emitted by `luxarch --emit gitleaks-context`. Paste it into the Makefile directly BELOW the
+# gitleaks-objects block: the gitleaks block's working-tree pass runs this program, and refuses when it
+# is missing. It is its own block because it is its own domain (BuildKit's ignore matcher), and the
+# gitleaks block with it inline was past the 1500 lines an emitted file may hold.
+# One process (python3 in the luxlint image, no network): `farm` lays out a link for each path in
+# `cand` (a `dir/` entry: every file under it) for BuildKit to judge, only where one of the builds in
+# `ctx` would send it (each build's own ignore file, read as BuildKit reads it, a directory it leaves
+# out whole never walked; an ignore file holding an escape or a class `kind` does not read, or a byte
+# outside printable ASCII, is not read here, so every path in that context is laid out), and `copy`
+# copies each path in `sent` out of the checkout, a link as a link and a file with its NUL bytes
+# stripped, below one empty line: gitleaks drops a file, and says nothing, when its first bytes are
+# those of a program, a PDF or another binary type (so a finding's line reads one higher than the
+# file's). Paths are bytes end to end.
+# The builds this makefile's image block declares, one `<context><TAB><Dockerfile>` line each, for
+# the working-tree pass: each image of IMAGES (or the one image) by the build core's `img_context` and
+# `img_dockerfile`, the mirror when MIRROR_VERSION is set, and each `--build-context <name>=<dir>` in
+# BUILD_ARGS (a named context reads its own `.dockerignore`, so its Dockerfile field is empty).
+override gitleaks_q = '$(subst ','\'',$(1))'
+override gitleaks_pair = printf '%s\t%s\n' $(call gitleaks_q,$(call img_context,$(1))) $(call gitleaks_q,$(call img_dockerfile,$(1)));
+override gitleaks_named = $(patsubst --build-context=%,%,$(filter --build-context=%,$(BUILD_ARGS))) $(patsubst --build-context:NEXT:%,%,$(filter --build-context:NEXT:%,$(join $(BUILD_ARGS),$(addprefix :NEXT:,$(wordlist 2,$(words $(BUILD_ARGS)),$(BUILD_ARGS))))))
+override gitleaks_declared = $(if $(value img_context),$(if $(IMAGE_LIST),$(foreach n,$(IMAGE_LIST),$(call gitleaks_pair,$(n))),$(call gitleaks_pair,))$(if $(strip $(MIRROR_VERSION)),$(call gitleaks_pair,MIRROR)))$(foreach x,$(strip $(gitleaks_named)),printf '%s\t\n' $(call gitleaks_q,$(patsubst $(firstword $(subst =, ,$(x)))=%,%,$(x)));)
+unexport gitleaks_q gitleaks_pair gitleaks_named gitleaks_declared
+override define gitleaks_context_py
+import os, sys
+mode, w, d = sys.argv[1], os.fsencode(sys.argv[2]), os.fsencode(sys.argv[3])
+def names(f):
+    with open(os.path.join(d, f), "rb") as h:
+        return [n for n in h.read().split(b"\n") if n]
+def entry(p):
+    return os.path.islink(p) or os.path.isfile(p)
+if mode == "farm":
+    import posixpath, re
+    def dec(b):
+        return b.decode("utf-8", "surrogateescape")
+    def clean(p):  # Go's filepath.Clean on a slash path
+        p = posixpath.normpath(p)
+        return p[1:] if p.startswith("//") else p
+    def kind(p):
+        # moby patternmatcher Pattern.compile. A `\` escapes one punctuation character and a `[...]` class
+        # holds no `[`, `*`, `?` or `\`; any other escape or class raises ValueError (not judged here)
+        reg, k, i, n = "^", "exact", 0, 0
+        while i < len(p):
+            ch, i, n = p[i], i + 1, n + 1
+            if ch == "\\":
+                if i >= len(p) or p[i].isalnum() or not p[i].isprintable():
+                    raise ValueError(p)
+                reg, k, i = reg + "\\" + p[i], "regexp", i + 1
+            elif ch == "[":
+                j = p.find("]", i)
+                body = p[i:j] if j > 0 else ""
+                if not body.lstrip("^") or re.search(r"[\[*?\\]", body):
+                    raise ValueError(p)
+                reg, k, i = reg + "[" + re.sub(r"([.+()|{}$])", r"\\\1", body) + "]", "regexp", j + 1
+            elif ch == "]":
+                raise ValueError(p)
+            elif ch == "*" and p[i:i + 1] == "*":
+                i += 2 if p[i + 1:i + 2] == "/" else 1
+                if i < len(p) or k != "exact":
+                    reg, k = reg + ("(.*/)?" if i < len(p) else ".*"), "regexp"
+                k = "suffix" if n == 1 else k if i < len(p) or k != "exact" else "prefix"
+            elif ch in "*?":
+                reg, k = reg + ("[^/]*" if ch == "*" else "[^/]"), "regexp"
+            else:  # Go leaves `^` unescaped: in a regexp pattern it anchors, as in Python
+                reg += ch if ch == "^" else re.escape(ch)
+        rx = re.compile(reg + r"\Z")
+        return {"exact": lambda s: s == p, "prefix": lambda s: s.startswith(p[:-2]),
+                "suffix": lambda s: s.endswith(p[2:]) or (p[2:3] == "/" and s == p[3:]),
+                "regexp": lambda s: rx.match(s) is not None}[k]
+    class Ignore:
+        # one build's ignore file as BuildKit applies it: moby ignorefile.ReadAll and patternmatcher.New,
+        # each path matched with its directory's results (MatchesUsingParentResults), and an excluded
+        # directory left out whole when no exception can reach into it (fsutil filterFS.Walk)
+        def __init__(self, pats):
+            bare = [(e, p.removesuffix("/**").removesuffix("/*")) for e, _m, p in pats]
+            self.pats, self.memo, self.exc = pats, {}, [p + "/" for e, p in bare if e]
+            self.prefix = not any(e and re.search(r"[*?^\[\]\\]", p) for e, p in bare)
+        def judge(self, path, parent):
+            hit, info = False, [False] * len(self.pats)
+            for j, (e, m, _p) in enumerate(self.pats):
+                got = parent[j] if parent else False
+                if not got and e == hit:
+                    up = path.split("/")
+                    got = m(path) or (not parent and any(m("/".join(up[:k])) for k in range(1, len(up))))
+                info[j] = got
+                hit = not e if got else hit
+            return hit, info
+        def skipped(self, dp):
+            if dp not in self.memo:
+                up = dp.rpartition("/")[0]
+                gone, info = self.skipped(up) if up else (False, None)
+                if not gone:
+                    hit, info = self.judge(dp, info)
+                    gone = hit and self.prefix and not any(x.startswith(dp + "/") for x in self.exc)
+                self.memo[dp] = (gone, info)
+            return self.memo[dp]
+        def sends(self, path):
+            up = path.rpartition("/")[0]
+            gone, info = self.skipped(up) if up else (False, None)
+            return not gone and not self.judge(path, info)[0]
+    def ignore(b):
+        # None where this cannot judge as BuildKit does (an escape or class `kind` does not read, a byte
+        # outside printable ASCII, an over-long line, a bare `!`): every path in that context is laid out
+        try:
+            t, pats = b.decode("ascii"), []
+            if re.search(r"[\x00-\x08\x0e-\x1f\x7f]|[^\n]{60000}", t):
+                return None
+            for ln in t.split("\n"):
+                ln = ln.removesuffix("\r")
+                if ln.startswith("#") or not ln.strip():
+                    continue
+                inv = ln.strip().startswith("!")
+                ln = ln.strip()[1:].strip() if inv else ln.strip()
+                ln = clean(ln) if ln else ln
+                ln = clean(("!" if inv else "") + (ln[1:] if len(ln) > 1 and ln.startswith("/") else ln))
+                if ln == "!":
+                    return None
+                e = ln.startswith("!")
+                pats.append((e, kind(ln[e:]), ln[e:]))
+        except (UnicodeDecodeError, ValueError, re.error):
+            return None
+        return Ignore(pats)
+    # each build this pass stages: `<n> TAB <context> TAB <ignore file>`, its ignore file copied to ig/<n>
+    ctx = []
+    for ln in names(b"ctx"):
+        n, c = ln.split(b"\t")[:2]
+        with open(os.path.join(d, b"ig", n), "rb") as h:
+            ctx.append((clean(dec(c)), ignore(h.read())))
+    def inside(p, c):
+        return p if c == "." else p[len(c) + 1:] if p.startswith(c + "/") else None
+    def reaches(dp):  # a build sends something under the directory dp, or its context lies below it
+        return any(c == dp or c.startswith(dp + "/") if (r := inside(dp, c)) is None else ig is None or not ig.skipped(r)[0] for c, ig in ctx)
+    def sent(p):
+        return any((r := inside(p, c)) is not None and (ig is None or ig.sends(r)) for c, ig in ctx)
+    for p in names(b"cand"):
+        src, got, s = os.path.join(w, p.rstrip(b"/")), [], dec(p.rstrip(b"/"))
+        if p.endswith(b"/") and reaches(s):
+            for here, dirs, files in os.walk(src):
+                at = dec(os.path.relpath(here, w))
+                dirs[:] = [n for n in dirs if os.path.islink(os.path.join(here, n)) or reaches(at + "/" + dec(n))]
+                got += [os.path.relpath(os.path.join(here, n), w) for n in files + dirs if entry(os.path.join(here, n)) and sent(at + "/" + dec(n))]
+        elif not p.endswith(b"/") and entry(src) and sent(s):
+            got.append(p)
+        for q in got:
+            if b"\n" in q:
+                print("REFUSING: a path in the working tree holds a newline, which this scan cannot name: rename it.")
+                sys.exit(1)
+            dst = os.path.join(d, b"s", q)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            if not os.path.lexists(dst):
+                os.symlink(b"-", dst)
+elif mode == "copy":
+    for p in names(b"sent"):
+        src, dst = os.path.join(w, p), os.path.join(d, b"t", p)
+        if not entry(src):
+            continue
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        if os.path.islink(src):
+            os.symlink(os.readlink(src), dst)
+            continue
+        with open(src, "rb") as i, open(dst, "wb") as o:
+            o.write(b"\n")
+            for chunk in iter(lambda: i.read(1 << 20), b""):
+                o.write(chunk.replace(b"\0", b""))
+endef
+unexport gitleaks_context_py
+# The rest of the gitleaks block's `builds` reader (its `gitleaks_stage_py` runs this after its own
+# text, in the same scope): which goals may build, by make's database; asking each of them, and each
+# sub-make, as a dry run; and printing what was read.
+override define gitleaks_asker_py
+    buildy = re.compile(r"\b(?:docker|podman)\b(?![ \t]+(?:" + "|".join(runs | {"login", "logout", "info", "version"}) + r")\b)|\b(?:buildx|g?make)\b|GITLEAKS_SUBMAKE|\$[({](?:shell|eval)\b|\$[({]\$")
+    def builder(db):
+        # which goals may build, by make's database: a recipe, its prerequisites' (explicit, pattern or
+        # `.DEFAULT`), and every variable they reference, followed to the end, naming docker or podman
+        # (but for a subcommand that builds nothing: run, push, login), buildx or make; `$(shell)`,
+        # `$(eval)`, a computed name and a second expansion count as naming one
+        vals, rules = {}, {}
+        for m in re.finditer(r"(?m)^(?:# )?(?:[^#\s:]+: )?(?:override |export )?([^\s=:#]+) (?::{1,3}|\+|\?|!)?= ?(.*)$", db):
+            vals.setdefault(m.group(1), []).append(m.group(2))
+        for m in re.finditer(r"(?ms)^define (\S+)\n(.*?)^endef$", db):
+            vals.setdefault(m.group(1), []).append(m.group(2))
+        def taints(text):
+            todo, seen = [text], set()
+            while todo:
+                t = todo.pop()
+                if buildy.search(t):
+                    return True
+                for a, b in re.findall(r"\$[({]\s*(?:call\s+|value\s+)?([^\s:,=()${}]+)|\$([A-Za-z0-9_])", t):
+                    if (a or b) not in seen:
+                        seen.add(a or b)
+                        todo += vals.get(a or b, [])
+            return False
+        files, pats = db.split("\n# Files\n", 1)[1], []
+        imp = db.split("\n# Implicit Rules\n", 1)[1].split("\n# Files\n", 1)[0] if "\n# Implicit Rules\n" in db else ""
+        for sect, into in ((files, None), (imp, pats)):
+            for blk in sect.split("\n\n"):
+                line0, has, rec = block(blk)
+                m = rule.match(line0)
+                if m:
+                    head = (line0[m.end():].split(";", 1) + [""])[:2]
+                    dirty = rec is None or taints(rec + head[1]) or "$" in head[0]
+                    for t in m.group(1).split():
+                        if into is None:
+                            rules.setdefault(t, []).append((head[0].replace("|", " ").split(), dirty, has))
+                        else:
+                            pats.append((t, dirty))
+        dflt = any(d for _p, d, _h in rules.get(".DEFAULT", []))
+        memo = {}
+        def builds(g):
+            if g not in memo:
+                memo[g] = False
+                rs = rules.get(g, [])
+                if not any(h for _p, _d, h in rs):  # no recipe of its own: make runs a pattern rule's or .DEFAULT's
+                    memo[g] = dflt or any(d for p, d in pats if re.fullmatch(re.escape(p).replace("%", ".*", 1), g))
+                memo[g] = memo[g] or any(d or any(builds(x) for x in ps) for ps, d, _h in rs)
+            return memo[g]
+        return builds
+    dummy, sentinel, truthy = "gitleaks-default-goal", "gitleaks-unread-value", ("", "1", "t", "T", "TRUE", "true", "True")
+    with open(os.path.join(d, b"bk") if os.path.isfile(os.path.join(d, b"bk")) else os.devnull, "rb") as h:
+        ubk = h.read().decode("utf-8", "surrogateescape")
+    def database(args, cwd, rel, hold, more, cv):
+        # make's database, each makefile a rewritten copy (`hold` gains them); None, unread, where it
+        # cannot be read or make generates a makefile the checkout lacks (its recipe writes nothing here)
+        try:
+            for k in (0, 1):
+                db = run(["-qpR", "--debug=m", *hold, *args, "__gitleaks_no_such_target__"], cwd, rel, more, cv).stdout
+                listed_mk = re.search(r"(?m)^MAKEFILE_LIST :?= ?(.*)$", db)
+                mklist = shlex.split(listed_mk.group(1)) if listed_mk else []
+                if not listed_mk or not all(own_copy(os.path.join(cwd, m)) for m in mklist):
+                    unread("")
+                    return None
+            hold += [y for m in mklist for y in ("-o", m)]
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            unread("")
+            return None
+        made = [m for m in re.findall(r"Must remake target '([^']*)'", db.split("Updating goal targets", 1)[0]) if not os.path.exists(os.path.join(cwd, m))
+                and "#  recipe to execute" in (re.search(r"(?ms)^" + re.escape(m) + r":.*?(?:\n\n|\Z)", db.split("\n# Files\n", 1)[-1]) or re.match("", "")).group(0)]
+        if "\n# Files\n" not in db or made:
+            was = whence[0]
+            whence[0] += " (make remakes " + made[0] + " as it reads the makefiles)" if made else ""
+            unread("")
+            whence[0] = was
+            return None
+        m = re.search(r"(?m)^DOCKER_BUILDKIT :?= ?(.*)$", db)
+        legacy_env[0] = ubk not in truthy or m is not None and m.group(1).strip() not in truthy
+        return db
+    norule = re.compile(r"(?:\S+: )?\*\*\* No rule to make target '([^']*)'\.(?:  Stop\.)?")
+    flagword = re.compile(r"\b(?:MAKEFLAGS|MFLAGS|MAKEOVERRIDES|GNUMAKEFLAGS)\b")
+    flag_memo = {}
+    def reads_flags(ctx):
+        # a recipe this run reaches that is not written in an image or artifact-image block, or a
+        # variable it references followed to the end, names make's own flags: it can print a line only
+        # under `--trace` (a line printed as make reads the makefiles is followed by make's own trace
+        # before any recipe, so it moves no recipe's place)
+        if ctx is None:
+            return True
+        db, cwd, goals = ctx
+        if (db, cwd, tuple(goals)) not in flag_memo:
+            pre, where, _tv, _pv = db_graph(db)
+            vals, recs = {}, {}
+            for m in re.finditer(r"(?m)^(?:# )?(?:[^#\s:]+: )?(?:override |export )?([^\s=:#]+) (?::{1,3}|\+|\?|!)?= ?(.*)$", db):
+                vals.setdefault(m.group(1), []).append(m.group(2))
+            for m in re.finditer(r"(?ms)^define (\S+)\n(.*?)^endef$", db):
+                vals.setdefault(m.group(1), []).append(m.group(2))
+            for blk in db.split("\n# Files\n", 1)[-1].split("\n\n"):
+                line0, _has, rec = block(blk)
+                m = rule.match(line0)
+                for t in m.group(1).split() if m and rec else ():
+                    recs.setdefault(t, []).append(rec + line0[m.end():])
+            reach, todo = set(), list(goals)
+            while todo:
+                x = todo.pop()
+                if x not in reach:
+                    reach.add(x)
+                    todo += pre.get(x, ())
+            def names_flags(text):
+                todo, seen = [text], set()
+                while todo:
+                    s = todo.pop()
+                    if flagword.search(s):
+                        return True
+                    for a, b in re.findall(r"\$[({]\s*(?:call\s+|value\s+)?([^\s:,=()${}]+)|\$([A-Za-z0-9_])", s):
+                        if (a or b) not in seen:
+                            seen.add(a or b)
+                            todo += vals.get(a or b, [])
+                return False
+            flag_memo[(db, cwd, tuple(goals))] = any(
+                names_flags(r) for t in reach for r in recs.get(t, ())
+                if not any(emitted_at(cwd, F, N) for F, N in where.get(t, ())))
+        return flag_memo[(db, cwd, tuple(goals))]
+    def dry(q, rel, one1, label, is_default=False, goals=(), ctx=None, alone=None):
+        # one dry run, read; one make stopped (an `$(error)`, a prerequisite no rule makes) printed part
+        # of what it runs, so it is unread, named, as is a `.DEFAULT` build from the goal's name.
+        # Each recipe it prints is read on its own, under the place `--trace` names for it, with the
+        # emitted blocks it is written in (v2; ctx: the database, directory and goals asked). A recipe
+        # prints text too, a line shaped like a trace among it, so before any recipe is credited the
+        # same dry run is asked without `--trace` (alone()): a line it prints that is shaped like a
+        # trace is a recipe's own, and then nothing in this run is credited (every build in the copy
+        # is read as the repo's). A recipe can print such a line only under `--trace` by reading make's
+        # flags, so neither is anything credited where a recipe this run reaches outside the blocks
+        # reads them (reads_flags)
+        whence[0] = label
+        if q is None:
+            unread("")
+            return
+        f0, n0 = set(found), len(submakes)
+        segs, key, buf = [], None, []
+        for ln in q.stdout.split("\n"):
+            m = traced.fullmatch(ln)
+            if m:
+                segs.append((key, buf))
+                key, buf = (m.group(1), int(m.group(2)), m.group(3)), []
+            else:
+                buf.append(ln)
+        segs.append((key, buf))
+        segs = [(k, b) for k, b in segs if "".join(b).strip()]
+        credit = [credited(ctx, key) for key, _b in segs]
+        if any(credit):
+            p = alone() if alone is not None else None
+            if p is None or any(traced.fullmatch(x) for x in p.stdout.split("\n")) or reads_flags(ctx):
+                credit = [frozenset()] * len(segs)
+        for (key, buf), c in zip(segs, credit):
+            emit[0] = c
+            commands("\n".join(buf), rel, one1)
+        emit[0] = frozenset()
+        if is_default and (any(dummy in "\t".join(x) for x in found - f0) or any(dummy in str(s[:3]) for s in submakes[n0:])):
+            found.intersection_update(f0)
+            del submakes[n0:]
+            whence[0] = label + " (its recipe builds from the goal's name)"
+            unread("")
+        # a goal with no rule at all runs nothing, there as here (`$(MAKE) smoke` with no smoke block)
+        err = [x.strip() for x in (q.stderr or "").splitlines() if "***" in x]
+        if q.returncode != 0 and not (err and all((m := norule.fullmatch(x)) and m.group(1) in goals for x in err)):
+            whence[0] = label + " (its dry run failed: " + (err[-1] if err else "make exited " + str(q.returncode))[:200] + ")"
+            unread("")
+    def asked(fn):
+        # what fn adds to the builds read and the sub-makes queued, taken back out
+        f0, n0 = set(found), len(submakes)
+        fn()
+        got, subs = found - f0, submakes[n0:]
+        found.intersection_update(f0)
+        del submakes[n0:]
+        return got, subs
+    for dd in sorted(need, key=len):
+        r0 = dd[len(wr):].lstrip("/")
+        names = set(os.listdir(top + dd[len(wr):]))
+        ent = next((n for n in ents if n in names), None)
+        if ent is None or posixpath.join(r0, ent) not in listed:
+            continue
+        cwd = top + dd[len(wr):]
+        rel = dd[len(wr):].lstrip("/") or "."
+        whence[0] = posixpath.join(r0, ent)
+        hold = [y for m in sorted(mks) if not os.path.relpath(m, dd).startswith("..") for y in ("-o", os.path.relpath(m, dd))]
+        hold += [y for g in mine for y in ("-o", g)]
+        mk = whence[0]
+        db = database(["-f", ent], cwd, rel, hold, {}, ())
+        if db is None:
+            continue
+        goals, one1 = goals_of(db, mk), oneshell(db)
+        parent[0] = {"cwd": cwd, "rel": rel, "args": ("-f", ent), "env": {}, "cvars": {}, "hold": tuple(hold),
+                     "files": (rel_of(ent, rel),)}
+        # every goal on its own (MAKECMDGOALS is that goal alone), the default goal with none, and
+        # a name no rule makes when `.DEFAULT` has a recipe; only a goal whose recipes may build is asked
+        dg, builds = re.search(r"(?m)^\.DEFAULT_GOAL :?= ?(\S.*)$", db), builder(db)
+        asks = ([None] if dg and builds(dg.group(1).strip()) else []) + [g for g in goals if builds(g)]
+        asks += [dummy] if builds(dummy) and re.search(r"(?m)^\.DEFAULT:.*\n(?:#.*\n)*?#  recipe to execute", db.split("\n# Files\n", 1)[1]) else []
+        def one(g, cwd=cwd, rel=rel, ent=ent, hold=hold, trace=True):
+            try:
+                return run(["-n", "-B", *(["--trace"] if trace else []), "--no-print-directory", *hold, "-f", ent, *([g] if g else [])], cwd, rel)
+            except (OSError, subprocess.TimeoutExpired):
+                return None
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            for g, q in zip(asks, pool.map(one, asks)):
+                dry(q, rel, one1, mk + ": " + (".DEFAULT" if g == dummy else g or "(its default goal)"), g == dummy, [g],
+                    None if g == dummy else (db, cwd, [g] if g else [dg.group(1).strip()] if dg else []), lambda g=g: one(g, trace=False))
+    # each sub-make a recipe runs (`$(MAKE) -f docker.mk image`, `$(MAKE) -C dir`), asked for the
+    # builds of the goals it is given, in the directory it runs in; one it cannot ask is unread
+    while submakes:
+        base, fs, gs, cv, ev, fl, unk, via = submakes.pop(0)
+        if (base, fs, gs, cv, ev, fl) in made_subs:
+            continue
+        made_subs.add((base, fs, gs, cv, ev, fl))
+        whence[0] = via + " (make -C " + " ".join([base, *(y for f in fs for y in ("-f", f)), *fl, *gs, *(c for _, c in cv)]) + ")"
+        here = posixpath.normpath(posixpath.join(top, base))
+        # a directory or makefile the checkout does not hold (one a recipe makes as it runs), one
+        # outside it, and more sub-makes than a real tree runs, are unread
+        if base.startswith(("/", "..")) or here != top and not here.startswith(top + "/") or len(made_subs) > 200 or not (
+                os.path.isdir(os.path.join(wr, base)) and all(os.path.lexists(os.path.join(wr, f)) for f in fs)
+                and all(own_copy(os.path.join(top, f)) for f in fs)):
+            unread("")
+            continue
+        args = [y for f in fs for y in ("-f", posixpath.relpath(f, base))] + list(fl)
+        def sub(cvd, envd, base=base, here=here, args=args, gs=gs, fs=fs, lab=whence[0]):
+            hold = [y for f in fs for y in ("-o", posixpath.relpath(f, base))] + [y for g in mine for y in ("-o", g)]
+            cvl, whence[0] = tuple(cvd.values()), lab
+            db = database(args, here, base, hold, envd, cvl)
+            if db is None:
+                return
+            goals_of(db, via, gs)
+            dg, builds = re.search(r"(?m)^\.DEFAULT_GOAL :?= ?(\S.*)$", db), builder(db)
+            if not any(builds(g) for g in gs or [dg.group(1).strip() if dg else dummy]):
+                return
+            parent[0] = {"cwd": here, "rel": base, "args": tuple(args), "env": envd, "cvars": cvd, "hold": tuple(hold), "files": fs}
+            legacy_env[0] = legacy_env[0] or envd.get("DOCKER_BUILDKIT", "") not in truthy
+            def ask(trace):
+                try:
+                    return run(["-n", "-k", "-B", *(["--trace"] if trace else []), "--no-print-directory", *hold, *args, *gs], here, base, envd, cvl)
+                except (OSError, subprocess.TimeoutExpired):
+                    return None
+            dry(ask(True), base, oneshell(db), lab, False, gs, (db, here, list(gs) or ([dg.group(1).strip()] if dg else [])), lambda: ask(False))
+        cvd, envd = dict(cv), dict(ev)
+        if not unk:
+            sub(cvd, envd)
+            continue
+        # a value the shell fills in: asked as a stand-in and with the variable not given at all, and
+        # both read; unread where the stand-in reaches a build's context, Dockerfile or a sub-make
+        a = asked(lambda: sub({n: (n + "=" + sentinel if n in unk else c) for n, c in cvd.items()}, {k: sentinel if k in unk else v for k, v in envd.items()}))
+        b = asked(lambda: sub({n: c for n, c in cvd.items() if n not in unk}, {k: v for k, v in envd.items() if k not in unk}))
+        if any(sentinel in "\t".join(x) for x in a[0]) or any(sentinel in str(s[:3]) for s in a[1]):
+            unread("")
+            continue
+        found.update(a[0] | b[0])
+        submakes.extend(a[1] + b[1])
+    # each Dockerfile the image block declares, as the file it is (`D`), so a recipe's build of it
+    # under another spelling is known for a build of it
+    declared = os.path.join(d, b"builds")
+    with open(declared if os.path.isfile(declared) else os.devnull, "rb") as h:
+        for x in h.read().split(b"\n"):
+            x = os.fsdecode(x).split("\t")
+            if len(x) > 1 and x[1] and not bad(x[1]):
+                found.add(("D", real(rel_of(x[1], "."))))
+    for f in sorted(found):
+        sys.stdout.write("\t".join(f) + "\n")
+endef
+unexport gitleaks_asker_py
 
 ##@ Release
 
@@ -2227,50 +3035,88 @@ status: ## Regenerate committed guard-status files (.lux*-status.json) — commi
 release-reds:
 	@$(REFUSE_OTHER_TREE)$(SKIP_NO_REGISTRY); \
 	set -e; trap 'exit 130' INT TERM HUP; \
-	for g in luxlint:$(LUXLINT_IMAGE) luxarch:$(LUXARCH_IMAGE) luxaudit:$(LUXAUDIT_IMAGE); do \
-	  rc=0; $(GUARD_RUN) $${g#*:} --json > ".$${g%%:*}-reds.json" || rc=$$?; \
-	  [ $$rc -le 1 ] && [ -s ".$${g%%:*}-reds.json" ] || { echo "release: $${g%%:*} --json reached no verdict (exit $$rc)"; exit 1; }; \
-	done
+	judged() { [ $$rc -le 1 ] && [ -s ".$$1-reds.json" ] || { echo "release: $$1 --json reached no verdict (exit $$rc)"; exit 1; }; }; \
+	rc=0; $(GUARD_RUN) $(LUXLINT_IMAGE) --json > .luxlint-reds.json || rc=$$?; judged luxlint; \
+	rc=0; $(GUARD_RUN) $(LUXARCH_IMAGE) --json > .luxarch-reds.json || rc=$$?; judged luxarch; \
+	rc=0; $(GUARD_RUN) $(LUXAUDIT_IMAGE) --json > .luxaudit-reds.json || rc=$$?; judged luxaudit
 
-# `docker pull` FIRST (per every guard's ONBOARDING): `docker run …:latest --version` alone
-# reads the LOCALLY-CACHED :latest, so a box that pulled weeks ago "confirms latest" while
-# actually behind. Pulling re-points the local tag at the registry's current one.
-guard-version-check: ## FATAL: fail if any guard pin is behind the published :latest (pulls :latest FIRST)
-	@$(SKIP_NO_REGISTRY); rc=0; \
-	for pair in "luxarch $(LUXARCH_VERSION)" "luxlint $(LUXLINT_VERSION)" "luxaudit $(LUXAUDIT_VERSION)"; do \
-	  set -- $$pair; g=$$1; pin=$$2; img=$(LUX_REGISTRY)/luxardolabs/$$g; \
-	  docker pull -q $$img:latest >/dev/null 2>&1 || { printf '✗ %s: could not pull %s:latest, so the pin %s was not judged\n' "$$g" "$$img" "$$pin"; rc=1; continue; }; \
-	  latest=$$(docker run --rm $$img:latest --version 2>/dev/null | awk '{print $$2}'); \
-	  if [ -z "$$latest" ]; then \
-	    printf '✗ %s: could not read %s:latest, so the pin %s was not judged\n' "$$g" "$$img" "$$pin"; rc=1; \
-	  elif [ "$$latest" != "$$pin" ]; then \
-	    printf '✗ %s pinned %s, latest %s — behind. Preview: --new-rules --since %s; then make guard-upgrade\n' "$$g" "$$pin" "$$latest" "$$pin"; rc=1; \
+# luxarch:guard-version-check asset v2 - DO NOT edit this marker line; it is how repo.emitted_assets_current knows your copy is current. Re-emit with `luxarch --emit guard-version-check`.
+# FATAL currency check, the first step of `make check`: fails when any guard pin is behind the
+# guard's published latest, so no agent works off a stale guard. `make guard-upgrade` clears it.
+# Every guard it runs goes through the guard-run block's `$(GUARD_RUN)` (`luxarch --emit guard-run`,
+# pasted above it), so each run is capped and labelled.
+# Latest is the registry's `:latest`, pulled first (a cached `:latest` may be behind, so a failed
+# pull fails the check), or with REGISTRY empty (guards loaded from the release tarball) the highest
+# released `<guard>:X.Y.Z` on this machine. A guard whose latest cannot be read fails the check, as
+# does a missing pin. The pin and latest are compared as versions (0.10.0 is above 0.9.0), never
+# only for a difference: a pin newer than the latest this machine can see, or one that is not a
+# released X.Y.Z (a pre-release, a moving tag), fails the check as currency NOT established, never
+# as a pin to move back. A guard's own repo builds that guard from its source and holds no pin for
+# it: where a VERSION file sits beside a pyproject.toml whose [project] name is a guard's and that
+# guard has no pin, it is skipped with one line saying so.
+# In the land queue's own worktree the queue keeps a record of the run (`luxarch-land-guards`, in that
+# worktree's git directory): the first check of a run writes each latest it reads there, and every later
+# one, the gate's included, compares with that, so a guard published while the run goes on fails the
+# next run, never this one after an hour of work. A pin above the recorded latest (the base took a
+# newer bump while the run went on) is compared with the published one, read again. The record opens
+# with the queue's process id, and counts only in that worktree and while that process runs.
+guard-version-check:  ## FATAL: fail if any guard pin is behind the published latest
+	@rc=0; self=; run=$$(git rev-parse --absolute-git-dir 2>/dev/null)/luxarch-land-guards; case "$$run" in */worktrees/land-queue/*|*/worktrees/land-queue[0-9]/*) ;; *) run=;; esac; \
+	if [ -n "$$run" ]; then qpid=$$(sed -n '1s/^queue \([0-9][0-9]*\)$$/\1/p' "$$run" 2>/dev/null); if [ -z "$$qpid" ] || ! kill -0 "$$qpid" 2>/dev/null; then run=; fi; fi; \
+	if [ -f VERSION ] && [ -f pyproject.toml ]; then self=$$(sed -n -E '/^\[project\][[:space:]]*$$/,/^\[/s/^name[[:space:]]*=[[:space:]]*"([^"]*)".*/\1/p' pyproject.toml); fi; \
+	for g in luxarch luxlint luxaudit; do \
+	  pin=$$(case $$g in luxarch) echo $(LUXARCH_VERSION);; luxlint) echo $(LUXLINT_VERSION);; luxaudit) echo $(LUXAUDIT_VERSION);; esac); \
+	  if [ -z "$$pin" ] && [ -n "$$self" ] && [ "$$g" = "$$self" ]; then echo "$$g: this repo builds $$g from its own source (VERSION, pyproject.toml [project] name), so it holds no pin for it — skipped"; continue; fi; \
+	  if [ -z "$$pin" ]; then printf '✗ %s: no pin in this makefile, so currency is NOT established\n' "$$g"; rc=1; continue; fi; \
+	  ref="$(REGISTRY)/luxardolabs/$$g"; latest=; [ -z "$$run" ] || latest=$$(awk -v r="$$ref" '$$1 == r { v = $$2 } END { print v }' "$$run"); \
+	  if [ -n "$$latest" ] && [ "$$latest" != "$$pin" ] && [ "$$(printf '%s\n%s\n' "$$pin" "$$latest" | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)" = "$$pin" ]; then latest=; fi; kept=$$latest; \
+	  if [ -n "$$latest" ]; then printf '%s: compared with %s, its latest when this land queue run started\n' "$$g" "$$latest"; \
+	  elif [ -n "$(REGISTRY)" ]; then \
+	    if docker pull -q $(REGISTRY)/luxardolabs/$$g:latest >/dev/null 2>&1; then latest=$$($(GUARD_RUN) $(REGISTRY)/luxardolabs/$$g:latest --version 2>/dev/null | awk '{print $$2}' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$$'); \
+	    else printf '✗ %s: could not pull its latest, and a copy cached here may be behind, so currency is NOT established\n' "$$g"; rc=1; continue; fi; \
+	  else \
+	    latest=$$(docker images --format '{{.Tag}}' $$g 2>/dev/null | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$$' | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1); \
 	  fi; \
-	done; exit $$rc
+	  if [ -n "$$run" ] && [ -n "$$latest" ] && [ -z "$$kept" ]; then printf '%s %s\n' "$$ref" "$$latest" >> "$$run"; fi; \
+	  if [ -z "$$latest" ]; then \
+	    printf '✗ %s: could not read its latest, so currency is NOT established\n' "$$g"; rc=1; \
+	  elif [ "$$latest" = "$$pin" ]; then :; \
+	  elif ! printf '%s\n' "$$pin" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$$'; then \
+	    printf '✗ %s pinned %s, which is not a released X.Y.Z, so it cannot be compared with latest %s: currency is NOT established\n' "$$g" "$$pin" "$$latest"; rc=1; \
+	  elif [ "$$(printf '%s\n%s\n' "$$pin" "$$latest" | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)" != "$$latest" ]; then \
+	    printf '✗ %s pinned %s, newer than the latest this machine can see (%s), so currency is NOT established. Keep the pin: load the newer release here (the guards bundle, or the registry), then re-run\n' "$$g" "$$pin" "$$latest"; rc=1; \
+	  else \
+	    printf '✗ %s pinned %s, latest %s — behind. Preview: --new-rules --since %s; then make guard-upgrade\n' "$$g" "$$pin" "$$latest" "$$pin"; rc=1; \
+	  fi; done; exit $$rc
 
-# luxarch:guard-upgrade asset v7 - DO NOT edit this marker line; it is how repo.emitted_assets_current knows your copy is current. Re-emit with `luxarch --emit guard-upgrade`.
+# luxarch:guard-upgrade asset v9 - DO NOT edit this marker line; it is how repo.emitted_assets_current knows your copy is current. Re-emit with `luxarch --emit guard-upgrade`.
 # Bumps each guard pin to its latest release and prints the rules the new luxarch adds (`--new-rules`).
-# The preview mounts `$(CURDIR)`, this makefile's directory, whatever directory `make -C` ran from.
+# Every guard it runs goes through the guard-run block's `$(GUARD_RUN)` (`luxarch --emit guard-run`,
+# pasted above it), so each run is capped and labelled, and the preview mounts `$(CURDIR)`, this
+# makefile's directory, whatever directory `make -C` ran from.
 # Latest is the registry's `:latest`, or with REGISTRY empty (guards loaded from the release tarball)
 # the highest released `<guard>:X.Y.Z` on this machine, never `:local`. The pin is rewritten with `sed`
 # into a temporary file beside the Makefile (its mode copied first), renamed over it (`mv`, one atomic
 # step: a failed write leaves the Makefile as it was), then read back: the same on macOS and Linux.
 # A guard whose latest cannot be read, or whose `:latest` could not be pulled (a copy cached here may
 # be behind), is named and fails the run: "all pins already at latest" is printed only when every
-# guard was read. A guard's own repo builds that guard from its source and holds no pin for it:
-# where a VERSION file sits beside a pyproject.toml whose [project] name is a guard's and that
-# guard has no pin, it is skipped with one line saying so; a pin it does hold is bumped as anywhere.
-# Anywhere else a missing pin fails the run.
+# guard was read. A pin only ever moves up. The pin and latest are compared as versions (0.10.0 is
+# above 0.9.0); a pin newer than the latest this machine can see, or one that is not a released
+# X.Y.Z (a pre-release, a moving tag), is left as it is, named, and fails the run. A guard's own
+# repo builds that guard from its source and holds no pin for it: where a VERSION file sits beside a
+# pyproject.toml whose [project] name is a guard's and that guard has no pin, it is skipped with one
+# line saying so; a pin it does hold is bumped as anywhere. Anywhere else a missing pin fails the
+# run.
 guard-upgrade:  ## Bump every guard pin to the published latest (prints what newly bites)
 	@unread=; checked=; bumped=; self=; \
 	if [ -f VERSION ] && [ -f pyproject.toml ]; then self=$$(sed -n -E '/^\[project\][[:space:]]*$$/,/^\[/s/^name[[:space:]]*=[[:space:]]*"([^"]*)".*/\1/p' pyproject.toml); fi; \
 	for g in luxarch luxlint luxaudit; do \
 	  var=$$(echo $$g | tr a-z A-Z)_VERSION; \
-	  old=$$(sed -n -E "s/^$$var[[:space:]]*:=[[:space:]]*//p" Makefile); \
+	  old=$$(sed -n -E "s/^$$var[[:space:]]*:=[[:space:]]*([^[:space:]#]*).*/\\1/p" Makefile); \
 	  if [ -z "$$old" ] && [ -n "$$self" ] && [ "$$g" = "$$self" ]; then echo "$$g: this repo builds $$g from its own source (VERSION, pyproject.toml [project] name), so it holds no pin for it — skipped"; continue; fi; \
 	  if [ -n "$(REGISTRY)" ]; then \
 	    img=$(REGISTRY)/luxardolabs/$$g; src="$$img:latest"; \
-	    if docker pull -q $$img:latest >/dev/null 2>&1; then latest=$$(docker run --rm $$img:latest --version 2>/dev/null | awk '{print $$2}'); \
+	    if docker pull -q $$img:latest >/dev/null 2>&1; then latest=$$($(GUARD_RUN) $$img:latest --version 2>/dev/null | awk '{print $$2}' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$$'); \
 	    else latest=; src="$$img:latest (the pull failed, and a copy cached here may be behind)"; fi; \
 	  else \
 	    img=$$g; src="a released $$g:X.Y.Z image on this machine (REGISTRY is empty)"; \
@@ -2279,16 +3125,19 @@ guard-upgrade:  ## Bump every guard pin to the published latest (prints what new
 	  if [ -z "$$old" ]; then echo "!! no $$var pin found in Makefile — NOT bumped"; unread="$$unread $$g"; continue; fi; \
 	  if [ -z "$$latest" ]; then echo "!! could not read $$src — $$var left at $$old"; unread="$$unread $$g"; continue; fi; \
 	  checked=1; \
+	  if [ "$$old" = "$$latest" ]; then continue; fi; \
+	  if ! printf '%s\n' "$$old" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$$'; then echo "!! $$var is $$old, not a released X.Y.Z, so it cannot be compared with latest $$latest — left as it is"; unread="$$unread $$g"; continue; fi; \
+	  if [ "$$(printf '%s\n%s\n' "$$old" "$$latest" | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)" != "$$latest" ]; then echo "!! $$var is $$old, newer than $$latest, the latest from $$src — left at $$old"; unread="$$unread $$g"; continue; fi; \
 	  tmp=$$(mktemp ./.guard-upgrade.XXXXXX) && cp -p Makefile "$$tmp" && sed -E "s|^($$var[[:space:]]*:=[[:space:]]*).*|\\1$$latest|" Makefile > "$$tmp" && mv -f "$$tmp" Makefile; rc=$$?; \
 	  if [ "$$rc" != 0 ]; then rm -f "$$tmp"; echo "!! could not rewrite Makefile (it is unchanged) — $$var NOT bumped"; exit 1; fi; \
-	  new=$$(sed -n -E "s/^$$var[[:space:]]*:=[[:space:]]*//p" Makefile); \
+	  new=$$(sed -n -E "s/^$$var[[:space:]]*:=[[:space:]]*([^[:space:]#]*).*/\\1/p" Makefile); \
 	  if [ "$$new" != "$$latest" ]; then echo "!! $$var did NOT change (still $$new)"; exit 1; fi; \
-	  if [ "$$old" != "$$latest" ]; then echo "$$var $$old -> $$latest"; bumped=1; fi; \
-	  [ "$$g" = luxarch ] && [ "$$old" != "$$latest" ] && docker run --rm -v '$(subst ','\'',$(CURDIR))':/repo $$img:$$latest --new-rules --since $$old || true; \
+	  echo "$$var $$old -> $$latest"; bumped=1; \
+	  [ "$$g" = luxarch ] && $(GUARD_RUN) $$img:$$latest --new-rules --since $$old || true; \
 	done; \
 	if [ -n "$$bumped" ]; then echo "pins bumped — re-run make check"; fi; \
 	if [ -z "$$checked" ]; then echo "!! could not read any guard's latest (the registry, or with REGISTRY empty this machine's released images) — NO pin was checked; currency NOT established"; exit 1; fi; \
-	if [ -n "$$unread" ]; then echo "!! NOT checked:$$unread (no pin, or its latest could not be read) — currency NOT established"; exit 1; fi; \
+	if [ -n "$$unread" ]; then echo "!! NOT checked:$$unread (no pin, its latest could not be read, or the pin is not one latest can replace) — currency NOT established"; exit 1; fi; \
 	if [ -z "$$bumped" ]; then echo "all pins already at latest"; fi
 
 help: ## Show this help

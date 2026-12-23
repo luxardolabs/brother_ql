@@ -19,8 +19,6 @@ LUX_REGISTRY ?= docker.<your-private-registry>
 
 # Machine settings for heavy jobs (a full guard scan, the suite, the gate). Set them here only:
 # the Makefile refuses them from the environment and the command line.
-# How many run on this machine at once, across every checkout (default 3):
-# HEAVY_SLOTS := 3
 # Each container's memory cap (default: a share of the Docker VM's memory):
 # HEAVY_MEMORY := 6g
 # Each container's CPU cap (default: none):
