@@ -71,7 +71,10 @@ def test_the_suite_skips_without_a_registry_and_runs_capped():
     assert "$(SKIP_NO_REGISTRY); D=" in first
     # The wheel's container and the suite's own.
     assert first.count("docker run --rm $(guard_caps)") == 2
-    assert "$(GUARD_RUN) -i $(LUXLINT_IMAGE) --coverage-ratchet <" in first
+    assert (
+        "c=0; $(GUARD_RUN) -i $(LUXLINT_IMAGE) --coverage-ratchet"
+        ' < "$$D/coverage.txt" > "$$D/ratchet.txt" || c=$$?;'
+    ) in first
     assert "[ $$rc -eq 0 ] || exit $$rc;" in first
     assert first.rstrip().endswith("exit $$c")
 
